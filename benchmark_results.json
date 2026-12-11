@@ -1,0 +1,150 @@
+{
+  "hardware": {
+    "platform": "Linux-6.8.0-151-generic-x86_64-with-glibc2.39",
+    "machine": "x86_64",
+    "python": "3.12.3",
+    "cv2_threads": 1,
+    "geo60_avx2": true,
+    "libgeo60_path": "bin/linux-x86_64/libgeo60.so"
+  },
+  "conveyor_2d_laser": {
+    "n_skus": 6,
+    "skus": [
+      "bracket_2hole",
+      "notched_washer",
+      "connector_fork",
+      "extruded_t_profile",
+      "hinge_plate",
+      "cam_gear"
+    ],
+    "n_bank_prototypes": 72,
+    "n_calibration_scans": 150,
+    "n_test_ok": 240,
+    "n_test_defective": 240,
+    "slot0_expected_hole_buckets": {
+      "bracket_2hole": 2,
+      "notched_washer": 1,
+      "connector_fork": 0,
+      "extruded_t_profile": 1,
+      "hinge_plate": 3,
+      "cam_gear": 1
+    },
+    "geo60_sku_thresholds_l1": {
+      "bracket_2hole": 123.4,
+      "notched_washer": 98.6,
+      "connector_fork": 130.7,
+      "extruded_t_profile": 134.3,
+      "hinge_plate": 117.3,
+      "cam_gear": 121.3
+    },
+    "methods": {
+      "geo60_128B": {
+        "descriptor_bytes": 128,
+        "bank_ram_bytes": 9216,
+        "encode_median_us": 944.18,
+        "match_median_us": 55.26,
+        "total_median_us": 1002.64,
+        "parts_per_sec_1core": 997.4,
+        "sku_accuracy_ok_pct": 100.0,
+        "precision_pct": 99.58,
+        "recall_pct": 99.17,
+        "f1_pct": 99.37,
+        "frr_pct": 0.42,
+        "per_defect_recall_pct": {
+          "obstructed_hole": 100.0,
+          "edge_burr": 96.67,
+          "chipped_corner": 100.0,
+          "bent_deformed": 100.0
+        },
+        "slot0_byte5_hole_gate_catches": 60,
+        "slot0_byte5_hole_total": 60
+      },
+      "fourier_contour_128B": {
+        "descriptor_bytes": 128,
+        "bank_ram_bytes": 9216,
+        "encode_median_us": 571.72,
+        "match_median_us": 67.96,
+        "total_median_us": 644.78,
+        "parts_per_sec_1core": 1550.9,
+        "sku_accuracy_ok_pct": 100.0,
+        "precision_pct": 93.01,
+        "recall_pct": 72.08,
+        "f1_pct": 81.22,
+        "frr_pct": 5.42,
+        "per_defect_recall_pct": {
+          "obstructed_hole": 20.0,
+          "edge_burr": 86.67,
+          "chipped_corner": 81.67,
+          "bent_deformed": 100.0
+        }
+      },
+      "hu_moments_28B": {
+        "descriptor_bytes": 28,
+        "bank_ram_bytes": 2016,
+        "encode_median_us": 482.51,
+        "match_median_us": 62.78,
+        "total_median_us": 547.02,
+        "parts_per_sec_1core": 1828.1,
+        "sku_accuracy_ok_pct": 95.0,
+        "precision_pct": 91.38,
+        "recall_pct": 22.08,
+        "f1_pct": 35.57,
+        "frr_pct": 2.08,
+        "per_defect_recall_pct": {
+          "obstructed_hole": 31.67,
+          "edge_burr": 20.0,
+          "chipped_corner": 26.67,
+          "bent_deformed": 10.0
+        }
+      }
+    }
+  },
+  "temporal_gate": {
+    "n_transits": 60,
+    "scans_per_transit": 7,
+    "transient_occlusion_width_pct": 18.0,
+    "raw_single_frame_at_ejector": {
+      "precision_pct": 66.67,
+      "recall_pct": 100.0,
+      "f1_pct": 80.0,
+      "frr_pct": 50.0,
+      "label_switches_total": 57
+    },
+    "temporal_gate_locked": {
+      "precision_pct": 100.0,
+      "recall_pct": 100.0,
+      "f1_pct": 100.0,
+      "frr_pct": 0.0,
+      "label_switches_total": 0,
+      "transits_locked_pct": 91.67,
+      "geo60_calls_encoded": 200,
+      "geo60_calls_skipped": 220,
+      "geo60_calls_saved_pct": 52.38
+    }
+  },
+  "rotary_1d_60bin": {
+    "n_test_revolutions": 400,
+    "regimes": [
+      "nominal",
+      "midband_resonance",
+      "torque_drop_incipient",
+      "bearing_eccentricity"
+    ],
+    "base60_1d_32B": {
+      "bytes": 32,
+      "regime_accuracy_pct": 100.0,
+      "anomaly_f1_pct": 100.0,
+      "false_alarm_rate_pct": 0.0,
+      "median_us_per_rev": 554.3,
+      "revs_per_sec_1core": 1804.1
+    },
+    "polar_libgeo60_128B": {
+      "bytes": 128,
+      "regime_accuracy_pct": 100.0,
+      "anomaly_f1_pct": 100.0,
+      "false_alarm_rate_pct": 0.0,
+      "median_us_per_rev": 1736.62,
+      "revs_per_sec_1core": 575.8
+    }
+  }
+}
