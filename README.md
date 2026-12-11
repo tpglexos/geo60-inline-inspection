@@ -1,4 +1,4 @@
-# `geo60-inline-inspection` — Zero-GPU Industrial Laser QA & 60-Bin Rotary Telemetry (`v0.1.0`)
+# `geo60-inline-inspection` — Zero-GPU Industrial Laser QA & 60-Bin Rotary Telemetry (`v0.2.0`)
 
 [![Zero GPU](https://img.shields.io/badge/Compute-1%20CPU%20Core%20(AVX2)-00E5FF?style=flat-square)](#measured-1-core-cpu-benchmarks)
 [![Descriptor](https://img.shields.io/badge/Descriptor-128%20Bytes%20(L1d)-00E676?style=flat-square)](#architecture-laser-curtain--cpu-no-gpu)
