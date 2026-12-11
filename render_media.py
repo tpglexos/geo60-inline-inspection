@@ -31,12 +31,16 @@ from inline_qa.laser_line_sim import SKU_SPECS, simulate_laser_scan
 from inline_qa.rotary_60bin_bench import (
     ROTARY_CLASSES,
     _THETA60,
+    encode_fft_1d_32b,
     encode_rotary_base60_q15,
-    rotary_60bin_to_polar_mask,
     synthesize_rotary_60bin,
 )
 from inline_qa.temporal_gate import TemporalGateTracker
-from run_benchmark import build_reference_and_thresholds, run_all_benchmarks
+from run_benchmark import (
+    build_reference_and_thresholds,
+    run_all_benchmarks,
+    strip_border_intruders,
+)
 
 ROOT_DIR = Path(__file__).resolve().parent
 MEDIA_DIR = ROOT_DIR / "docs" / "media"
@@ -502,47 +506,56 @@ def render_laser_inspection_png(
 
     # Bottom-Right Panel: Head-to-Head Benchmark Comparison (x=698..1260, y=404..702)
     _card(canvas, 698, 404, 1260, 702, accent_top=GREEN)
+    c_bench = bench["conveyor_2d_laser"]
+    n_total_scans = int(c_bench["n_test_ok"]) + int(c_bench["n_test_defective"])
     cv2.putText(
         canvas,
-        "1-CORE CPU BENCHMARK (6 SKUs, 480 BLIND SCANS, ZERO LEAKAGE)",
-        (714, 430),
+        f"1-CORE CPU BENCHMARK (6 SKUs, {n_total_scans} BLIND SCANS, ZERO LEAKAGE)",
+        (714, 428),
         FONT,
-        0.45,
+        0.44,
         TEXT_PRI,
         1,
         cv2.LINE_AA,
     )
 
-    m_geo = bench["conveyor_2d_laser"]["methods"]["geo60_128B"]
-    m_ft = bench["conveyor_2d_laser"]["methods"]["fourier_contour_128B"]
-    m_hu = bench["conveyor_2d_laser"]["methods"]["hu_moments_28B"]
+    m_geo = c_bench["methods"]["geo60_128B"]
+    m_cc = c_bench["methods"]["opencv_ccomp_hybrid"]
+    m_ft = c_bench["methods"]["fourier_contour_128B"]
+    m_hu = c_bench["methods"]["hu_moments_28B"]
 
     rows = [
-        ("geo60 128 B (AVX2)", m_geo["f1_pct"], m_geo["frr_pct"], m_geo["per_defect_recall_pct"]["obstructed_hole"], GREEN),
-        ("Fourier Contour 128 B", m_ft["f1_pct"], m_ft["frr_pct"], m_ft["per_defect_recall_pct"]["obstructed_hole"], STEEL),
-        ("Hu Moments 28 B", m_hu["f1_pct"], m_hu["frr_pct"], m_hu["per_defect_recall_pct"]["obstructed_hole"], (120, 125, 132)),
+        ("geo60 128 B (AVX2)", m_geo, GREEN),
+        ("OpenCV CCOMP+Fourier", m_cc, CYAN),
+        ("Fourier Contour 128 B", m_ft, STEEL),
+        ("Hu Moments 28 B", m_hu, (120, 125, 132)),
     ]
 
     bar_x0 = 716
-    bar_w = 360
-    for idx, (label, f1, frr, hole_rec, col) in enumerate(rows):
-        ry = 456 + idx * 58
-        cv2.putText(canvas, label, (bar_x0, ry), FONT, 0.45, TEXT_PRI if idx == 0 else TEXT_MUT, 1, cv2.LINE_AA)
+    bar_full = 524
+    for idx, (label, mobj, col) in enumerate(rows):
+        ry = 452 + idx * 43
+        f1 = float(mobj["f1_pct"])
+        frr = float(mobj["frr_pct"])
+        pd_m = mobj["per_defect_recall_pct"]
+        h_rec = float(pd_m["obstructed_hole"])
+        ub_rec = float(pd_m["subtle_micro_burr"])
+        cv2.putText(canvas, label, (bar_x0, ry), FONT, 0.42, TEXT_PRI if idx == 0 else TEXT_MUT, 1, cv2.LINE_AA)
         cv2.putText(
             canvas,
-            f"F1: {f1:5.2f}%   FRR: {frr:4.2f}%   Hole: {hole_rec:5.1f}%",
-            (bar_x0 + 210, ry),
+            f"F1:{f1:5.1f}%  FRR:{frr:4.2f}%  Hole:{h_rec:4.0f}%  uBurr:{ub_rec:4.1f}%",
+            (bar_x0 + 186, ry),
             FONT,
-            0.39,
-            col if idx == 0 else TEXT_MUT,
+            0.37,
+            col if idx == 0 else TEXT_PRI,
             1,
             cv2.LINE_AA,
         )
-        by = ry + 10
-        cv2.rectangle(canvas, (bar_x0, by), (bar_x0 + bar_w + 150, by + 18), (28, 20, 14), -1)
-        bw = int((bar_w + 150) * (f1 / 100.0))
-        cv2.rectangle(canvas, (bar_x0, by), (bar_x0 + bw, by + 18), col, -1)
-        cv2.rectangle(canvas, (bar_x0, by), (bar_x0 + bar_w + 150, by + 18), BORDER_SUB, 1)
+        by = ry + 7
+        cv2.rectangle(canvas, (bar_x0, by), (bar_x0 + bar_full, by + 13), (28, 20, 14), -1)
+        bw = int(bar_full * (f1 / 100.0))
+        cv2.rectangle(canvas, (bar_x0, by), (bar_x0 + bw, by + 13), col, -1)
+        cv2.rectangle(canvas, (bar_x0, by), (bar_x0 + bar_full, by + 13), BORDER_SUB, 1)
 
     # Per-defect breakdown callout box at bottom-right
     cv2.rectangle(canvas, (716, 626), (1244, 688), CARD_ALT, -1)
@@ -550,22 +563,22 @@ def render_laser_inspection_png(
     pd = m_geo["per_defect_recall_pct"]
     cv2.putText(
         canvas,
-        f"GEO60 RECALL:  Hole {pd['obstructed_hole']:.0f}% | Burr {pd['edge_burr']:.1f}% | "
-        f"Chip {pd['chipped_corner']:.0f}% | Bent {pd['bent_deformed']:.0f}%",
-        (728, 650),
+        f"GEO60 RECALL: Hole {pd['obstructed_hole']:.0f}% | Burr {pd['edge_burr']:.1f}% | "
+        f"uBurr {pd['subtle_micro_burr']:.1f}% | Chip {pd['chipped_corner']:.0f}% | Bent {pd['bent_deformed']:.0f}%",
+        (724, 650),
         FONT,
-        0.38,
+        0.36,
         CYAN,
         1,
         cv2.LINE_AA,
     )
     cv2.putText(
         canvas,
-        f"SKU Acc: {m_geo['sku_accuracy_ok_pct']:.2f}%  |  "
-        f"Fourier Blind Inside (20% Hole) & 13x Higher FRR ({m_ft['frr_pct']:.2f}%)",
-        (728, 675),
+        f"vs OpenCV CCOMP+Fourier: +{(m_geo['f1_pct'] - m_cc['f1_pct']):.1f} pts F1  |  "
+        f"FRR {m_geo['frr_pct']:.2f}% vs {m_cc['frr_pct']:.2f}% (25% Border Intrusion)",
+        (724, 675),
         FONT,
-        0.37,
+        0.36,
         TEXT_PRI,
         1,
         cv2.LINE_AA,
@@ -677,13 +690,14 @@ def render_laser_conveyor_gif(
                         scale=1.0,
                         jitter_px=1,
                         occlusion_ratio=0.18 if dust_now else 0.0,
+                        asymmetric_occlusion=dust_now,
                     )
                     last_mask = scan.mask
                     bbox = (0.15 + 0.04 * (step - 5), 0.35, 0.18, 0.30)
                     needs_enc, _tr = tracker.should_classify_bbox(step, bbox)
 
-                    # Always compute raw single-frame to demonstrate dust resilience honestly
-                    engine.encode_128(scan.mask, out=qbuf[0])
+                    # Always compute raw single-frame to demonstrate asymmetric dust resilience honestly
+                    engine.encode_128(strip_border_intruders(scan.mask), out=qbuf[0])
                     idx_m, dist_m = engine.search_top1_128(qbuf[0], bank, prune_mode=PruneMode.CONSERVATIVE)
                     pred_sku = bank_skus[idx_m]
                     hole_err = int(qbuf[0, 5]) != exp_b[pred_sku]
@@ -956,7 +970,6 @@ def render_laser_conveyor_gif(
 # ---------------------------------------------------------------------------
 
 def render_rotary_telemetry_png(
-    engine: Geo60Runtime,
     bench: Dict[str, Any],
     out_path: Path,
 ) -> None:
@@ -968,24 +981,25 @@ def render_rotary_telemetry_png(
     cv2.line(canvas, (0, 56), (W, 56), AMBER, 1, cv2.LINE_AA)
     cv2.putText(
         canvas,
-        "BASE-60 CYCLOTOMIC ROTARY TELEMETRY  //  60 BINS/REV (6 deg/BIN)",
+        "BASE-60 1D ROTARY TELEMETRY  //  32 B Q15 INTEGER vs 32 B FLOAT32 FFT",
         (22, 35),
         FONT_MONO,
-        0.68,
+        0.64,
         TEXT_PRI,
         2,
         cv2.LINE_AA,
     )
     rot_m = bench["rotary_1d_60bin"]
-    px = 860
-    px = _pill(canvas, px, 14, f"ACC: {rot_m['base60_1d_32B']['regime_accuracy_pct']:.1f}%", GREEN, scale=0.43) + 10
-    px = _pill(canvas, px, 14, f"FAR: {rot_m['base60_1d_32B']['false_alarm_rate_pct']:.2f}%", CYAN, scale=0.43) + 10
-    _pill(canvas, px, 14, "PHASE-INVARIANT", AMBER, scale=0.43)
+    px = 870
+    px = _pill(canvas, px, 14, f"ACC: {rot_m['base60_1d_32B']['regime_accuracy_pct']:.1f}%", GREEN, scale=0.42) + 8
+    px = _pill(canvas, px, 14, f"FAR: {rot_m['base60_1d_32B']['false_alarm_rate_pct']:.2f}%", CYAN, scale=0.42) + 8
+    _pill(canvas, px, 14, "60 BINS/REV", AMBER, scale=0.42)
 
-    # Generate real waveforms + Q15 signatures + libgeo60 polar distances vs nominal
+    # Generate real 1D waveforms + 32 B Q15 & 32 B FFT signatures vs nominal reference
     rng = np.random.default_rng(777)
     w_nom_ref = synthesize_rotary_60bin("nominal", rng)
-    bc_nom_ref = engine.encode_128(rotary_60bin_to_polar_mask(w_nom_ref))
+    v32_nom_ref = encode_rotary_base60_q15(w_nom_ref).astype(np.int16)
+    vfft_nom_ref = encode_fft_1d_32b(w_nom_ref)
 
     panels = [
         ("1. NOMINAL DRIVE", "nominal", GREEN, "HEALTHY SHAFT", "Smooth drive + mild 4th detent"),
@@ -1010,16 +1024,15 @@ def render_rotary_telemetry_png(
 
         sig = synthesize_rotary_60bin(regime, np.random.default_rng(900 + i))
         v32 = encode_rotary_base60_q15(sig)
-        pmask = rotary_60bin_to_polar_mask(sig)
-        bc128 = engine.encode_128(pmask)
-        d128 = engine.distance_128(bc128, bc_nom_ref, prune_mode=PruneMode.OFF)
+        vfft = encode_fft_1d_32b(sig)
+        d1_b60 = int(np.abs(v32.astype(np.int16) - v32_nom_ref).sum())
+        d2_fft = float(np.linalg.norm(vfft - vfft_nom_ref))
 
-        # Polar Cyclotomic Radar Dial (center at cx, cy, R=106)
+        # Polar 60-bin Shaft Waveform Dial (pure 1D polar visualization, center R=106)
         pcx = cx1 + card_w // 2
         pcy = cy1 + 188
         r_ref = 78.0
 
-        # Concentric reference rings + 60 radial ticks (12 major sectors every 30 deg)
         for rr in (42, 78, 108):
             cv2.circle(canvas, (pcx, pcy), rr, (52, 42, 32), 1, cv2.LINE_AA)
         for k in range(60):
@@ -1031,13 +1044,11 @@ def render_rotary_telemetry_png(
             y_b = int(round(pcy + 111 * math.sin(ang)))
             cv2.line(canvas, (x_a, y_a), (x_b, y_b), BORDER_HI if (k % 5 == 0) else BORDER_SUB, 1, cv2.LINE_AA)
 
-        # Degree labels at 0, 90, 180, 270
         cv2.putText(canvas, "0 deg", (pcx + 115, pcy + 4), FONT, 0.34, TEXT_MUT, 1, cv2.LINE_AA)
         cv2.putText(canvas, "90", (pcx - 8, pcy + 124), FONT, 0.34, TEXT_MUT, 1, cv2.LINE_AA)
         cv2.putText(canvas, "180", (pcx - 138, pcy + 4), FONT, 0.34, TEXT_MUT, 1, cv2.LINE_AA)
         cv2.putText(canvas, "270", (pcx - 12, pcy - 115), FONT, 0.34, TEXT_MUT, 1, cv2.LINE_AA)
 
-        # Glowing Polar Waveform Polygon (60 vertices)
         s_norm = sig / max(1e-6, float(np.mean(sig)))
         radii = np.clip(s_norm * r_ref, 22.0, 114.0)
         pts = np.stack(
@@ -1047,21 +1058,17 @@ def render_rotary_telemetry_png(
             ],
             axis=1,
         )
-        # Translucent polar fill
         ov = canvas.copy()
         cv2.fillPoly(ov, [pts], col)
         cv2.addWeighted(ov, 0.24, canvas, 0.76, 0, canvas)
-        # Neon contour glow
         glow = np.zeros_like(canvas)
         cv2.polylines(glow, [pts], True, col, 4, cv2.LINE_AA)
         glow = cv2.GaussianBlur(glow, (11, 11), 0)
         canvas = cv2.add(canvas, glow)
         cv2.polylines(canvas, [pts], True, col, 2, cv2.LINE_AA)
-        # Nominal unit ring reference
         cv2.circle(canvas, (pcx, pcy), int(r_ref), (150, 145, 138), 1, cv2.LINE_AA)
 
-        # Center telemetry readout inside dial
-        cv2.putText(canvas, f"d1={d128}", (pcx - 28, pcy + 5), FONT, 0.44, TEXT_PRI, 1, cv2.LINE_AA)
+        cv2.putText(canvas, f"L1={d1_b60}", (pcx - 32, pcy + 5), FONT, 0.42, TEXT_PRI, 1, cv2.LINE_AA)
 
         # Base-60 Q15 1D Harmonic Spectrum Bar Chart (k=1..15)
         cv2.putText(
@@ -1092,10 +1099,10 @@ def render_rotary_telemetry_png(
 
         cv2.putText(
             canvas,
-            f"Polar libgeo60 128 B Dist vs Nominal: d1 = {d128}",
+            f"32B Q15 L1 vs Nom: {d1_b60}   |   32B FFT L2: {d2_fft:.3f}",
             (cx1 + 16, cy2 - 12),
             FONT,
-            0.39,
+            0.38,
             col,
             1,
             cv2.LINE_AA,
@@ -1104,25 +1111,25 @@ def render_rotary_telemetry_png(
     # Bottom Summary Strip (y=564..626)
     _card(canvas, 20, 564, 1260, 626, fill=CARD_ALT, border=BORDER_HI)
     b1d = rot_m["base60_1d_32B"]
-    b128 = rot_m["polar_libgeo60_128B"]
+    bfft = rot_m["fft_1d_32B"]
     cv2.putText(
         canvas,
         f"400 TEST REVOLUTIONS (ARBITRARY 0..360 deg SHAFT PHASE + ADC NOISE)   |   "
-        f"Base-60 1D (32 B Q15): {b1d['regime_accuracy_pct']:.2f}% Acc | {b1d['false_alarm_rate_pct']:.2f}% FAR | {b1d['revs_per_sec_1core']:.0f} rev/s",
-        (36, 591),
+        f"base60_1d_32B (32 B uint8 L1): {b1d['regime_accuracy_pct']:.2f}% Acc | {b1d['false_alarm_rate_pct']:.2f}% FAR | {b1d['revs_per_sec_1core']:.0f} rev/s",
+        (30, 591),
         FONT,
-        0.42,
+        0.41,
         GREEN,
         1,
         cv2.LINE_AA,
     )
     cv2.putText(
         canvas,
-        f"Polar -> libgeo60.so (128 B AVX2): {b128['regime_accuracy_pct']:.2f}% Acc | {b128['false_alarm_rate_pct']:.2f}% FAR | {b128['revs_per_sec_1core']:.0f} rev/s   |   "
-        "Base-60 divisors (1,2,3,4,5,6,10,12,15) prevent leakage.",
-        (36, 615),
+        f"fft_1d_32B (32 B float32 L2): {bfft['regime_accuracy_pct']:.2f}% Acc | {bfft['false_alarm_rate_pct']:.2f}% FAR | {bfft['revs_per_sec_1core']:.0f} rev/s   |   "
+        "uint8 Q15 resolves all k=1..15 + slew in 32 B (FFT pools k=7..15).",
+        (30, 615),
         FONT,
-        0.39,
+        0.38,
         TEXT_PRI,
         1,
         cv2.LINE_AA,
@@ -1153,7 +1160,7 @@ def main() -> None:
     print("Rendering 2/3:", p2.name)
     render_laser_conveyor_gif(engine, ref, p2)
     print("Rendering 3/3:", p3.name)
-    render_rotary_telemetry_png(engine, bench, p3)
+    render_rotary_telemetry_png(bench, p3)
 
     for p in (p1, p2, p3):
         sz_kb = p.stat().st_size / 1024.0

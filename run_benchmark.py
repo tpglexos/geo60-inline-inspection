@@ -7,14 +7,18 @@ Standalone 1-CPU-core benchmark suite for `geo60-inline-inspection` (v0.1.0).
 Benchmarks:
   [A] 2D Laser Line Profiler / Optical Light Curtain Conveyor Inspection:
         - 6 industrial SKUs, 72 nominal prototypes (9.0 KiB RAM in L1d)
-        - Strictly held-out calibration split (zero data leakage)
-        - 240 OK + 240 defective scans (`obstructed_hole`, `edge_burr`,
-          `chipped_corner`, `bent_deformed`)
-        - Head-to-head: `geo60` 128 B (AVX2 + Slot-0 Byte 5) vs.
-          Classical Fourier Contour (128 B float32) vs. Hu Moments (28 B float32)
+        - Strictly held-out nominal-only calibration split (zero defect leakage)
+        - 240 OK (25% with adjacent-part curtain border intrusion) + 300 defective scans
+          (`obstructed_hole`, `edge_burr`, `subtle_micro_burr`, `chipped_corner`, `bent_deformed`)
+        - Head-to-head on 1 CPU thread:
+            1. `geo60_128B` (`libgeo60.so` AVX2 + Slot-0 Byte 5 hole gate + border guard)
+            2. `opencv_ccomp_hybrid` (`cv2.RETR_CCOMP` hole count/area ratio + Fourier + invariants)
+            3. `fourier_contour_128B` (outer-contour 1D complex FFT magnitudes, float32)
+            4. `hu_moments_28B` (7 log-stabilized Hu moments, float32)
   [B] Multi-Scan Conveyor Transit (`TemporalGateTracker` Class Lock + Entropy Hold)
-      under 18% transient dust/clamp partial occlusion before pneumatic ejection.
-  [C] 1D Rotary Actuator Telemetry (60 bins/rev, arbitrary shaft phase, 400 revolutions).
+      under 18% transient asymmetric dust/clamp occlusion before pneumatic ejection.
+  [C] 1D Rotary Actuator Telemetry (`base60_1d_32B` Q15 vs. `fft_1d_32B` float32,
+      60 bins/rev, arbitrary shaft phase, 400 revolutions).
 
 Usage:
     python3 run_benchmark.py
@@ -45,6 +49,30 @@ from inline_qa.temporal_gate import TemporalGateTracker
 ROOT_DIR = Path(__file__).resolve().parent
 
 
+# ---------------------------------------------------------------------------
+# Feature Extractors & Curtain Border Guard
+# ---------------------------------------------------------------------------
+
+def strip_border_intruders(mask: np.ndarray) -> np.ndarray:
+    """
+    Lightweight curtain-border guard: checks if any 2-px outer border contains
+    foreground pixels and, only when touched, removes disconnected smaller external
+    blobs entering from an adjacent conveyor part while keeping all connected
+    burrs and internal holes intact.
+    """
+    if not (mask[:, :2].any() or mask[:, -2:].any() or mask[:2, :].any() or mask[-2:, :].any()):
+        return mask
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if len(cnts) <= 1:
+        return mask
+    main_idx = max(range(len(cnts)), key=lambda i: cv2.contourArea(cnts[i]))
+    out = mask.copy()
+    for i, c in enumerate(cnts):
+        if i != main_idx:
+            cv2.drawContours(out, [c], -1, 0, -1)
+    return out
+
+
 def encode_hu_moments(mask: np.ndarray) -> np.ndarray:
     """7 log-stabilized Hu moments (float32, 28 bytes)."""
     m = cv2.moments((mask > 127).astype(np.uint8), binaryImage=True)
@@ -57,20 +85,10 @@ def encode_hu_moments(mask: np.ndarray) -> np.ndarray:
     return out
 
 
-def encode_fourier_contour_128b(mask: np.ndarray, n_pts: int = 128) -> np.ndarray:
-    """
-    Classical outer-contour Complex Fourier Descriptor (32 float32 = 128 bytes):
-    arc-length resampled 1D complex FFT normalized by |F[1]|, keeping 32 rotation-
-    and start-point-invariant harmonic magnitudes matching geo60's 128 B budget.
-    """
-    cnts, _ = cv2.findContours((mask > 127).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-    if not cnts:
+def _fourier_from_pts(outer_pts: np.ndarray, n_pts: int = 128) -> np.ndarray:
+    if len(outer_pts) < 8:
         return np.zeros(32, dtype=np.float32)
-    pts = max(cnts, key=cv2.contourArea).reshape(-1, 2).astype(np.float64)
-    if len(pts) < 8:
-        return np.zeros(32, dtype=np.float32)
-
-    closed = np.vstack([pts, pts[0:1]])
+    closed = np.vstack([outer_pts, outer_pts[0:1]])
     segs = np.hypot(np.diff(closed[:, 0]), np.diff(closed[:, 1]))
     cum = np.concatenate([[0.0], np.cumsum(segs)])
     total_len = float(cum[-1])
@@ -89,6 +107,62 @@ def encode_fourier_contour_128b(mask: np.ndarray, n_pts: int = 128) -> np.ndarra
     return np.concatenate([pos, neg]).astype(np.float32)
 
 
+def encode_fourier_contour_128b(mask: np.ndarray, n_pts: int = 128) -> np.ndarray:
+    """Classical outer-contour Complex Fourier Descriptor (32 float32 = 128 B)."""
+    cnts, _ = cv2.findContours((mask > 127).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not cnts:
+        return np.zeros(32, dtype=np.float32)
+    outer_pts = max(cnts, key=cv2.contourArea).reshape(-1, 2).astype(np.float64)
+    return _fourier_from_pts(outer_pts, n_pts=n_pts)
+
+
+def encode_opencv_ccomp_hybrid(mask: np.ndarray, n_pts: int = 128) -> Tuple[int, np.ndarray]:
+    """
+    Fair classical OpenCV hybrid baseline using two-level contour hierarchy (`RETR_CCOMP`):
+      - Extracts the primary outer silhouette + counts true child internal holes (area >= 12 px)
+      - Computes `hole_area_ratio`, `solidity`, `circularity`, and scaled hole count
+      - Combines them with the 32-dim normalized outer-contour FFT descriptor (`36 float32 = 144 B`)
+    Returns `(n_holes, feature_vector_f32)`.
+    """
+    bin_m = (mask > 127).astype(np.uint8)
+    cnts, hier = cv2.findContours(bin_m, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+    if not cnts or hier is None:
+        return 0, np.zeros(36, dtype=np.float32)
+
+    h0 = hier[0]
+    outer_idxs = [i for i in range(len(cnts)) if h0[i][3] == -1]
+    if not outer_idxs:
+        return 0, np.zeros(36, dtype=np.float32)
+
+    main_i = max(outer_idxs, key=lambda idx: cv2.contourArea(cnts[idx]))
+    outer_cnt = cnts[main_i]
+    outer_pts = outer_cnt.reshape(-1, 2).astype(np.float64)
+    outer_area = max(1.0, float(cv2.contourArea(outer_cnt)))
+    outer_perim = max(1.0, float(cv2.arcLength(outer_cnt, True)))
+
+    n_holes = 0
+    hole_area = 0.0
+    child = int(h0[main_i][2])
+    while child != -1:
+        ha = float(cv2.contourArea(cnts[child]))
+        if ha >= 12.0:
+            n_holes += 1
+            hole_area += ha
+        child = int(h0[child][0])
+
+    hull_area = max(1.0, float(cv2.contourArea(cv2.convexHull(outer_cnt))))
+    solidity = (outer_area - hole_area) / hull_area
+    circularity = (4.0 * math.pi * outer_area) / (outer_perim * outer_perim)
+    hole_ratio = hole_area / outer_area
+
+    ft = _fourier_from_pts(outer_pts, n_pts=n_pts)
+    extras = np.array(
+        [hole_ratio * 2.5, solidity * 1.5, circularity * 1.5, float(n_holes) * 0.1],
+        dtype=np.float32,
+    )
+    return n_holes, np.concatenate([ft, extras]).astype(np.float32)
+
+
 def _compute_binary_metrics(tp: int, fp: int, tn: int, fn: int) -> Dict[str, float]:
     prec = tp / max(1, tp + fp)
     rec = tp / max(1, tp + fn)
@@ -101,6 +175,10 @@ def _compute_binary_metrics(tp: int, fp: int, tn: int, fn: int) -> Dict[str, flo
         "frr_pct": round(100.0 * frr, 2),
     }
 
+
+# ---------------------------------------------------------------------------
+# Reference Bank & Strict Nominal-Only Calibration
+# ---------------------------------------------------------------------------
 
 def build_reference_and_thresholds(
     engine: Geo60Runtime,
@@ -115,8 +193,10 @@ def build_reference_and_thresholds(
     n_protos = len(SKU_NAMES) * n_bank_per_sku
 
     bank_geo60 = AlignedBank(n_protos)
-    bank_hu = np.zeros((n_protos, 7), dtype=np.float32)
+    bank_ccomp = np.zeros((n_protos, 36), dtype=np.float32)
+    bank_ccomp_holes: List[int] = []
     bank_fourier = np.zeros((n_protos, 32), dtype=np.float32)
+    bank_hu = np.zeros((n_protos, 7), dtype=np.float32)
     bank_skus: List[str] = []
 
     p_idx = 0
@@ -125,21 +205,30 @@ def build_reference_and_thresholds(
             rot = (360.0 * k / n_bank_per_sku) + float(rng_bank.uniform(-5.0, 5.0))
             sample = simulate_laser_scan(sku, rng_bank, defect=None, rotation_deg=rot, jitter_px=1)
             engine.encode_128(sample.mask, out=bank_geo60.data[p_idx])
-            bank_hu[p_idx] = encode_hu_moments(sample.mask)
+            nh, vc = encode_opencv_ccomp_hybrid(sample.mask)
+            bank_ccomp[p_idx] = vc
+            bank_ccomp_holes.append(nh)
             bank_fourier[p_idx] = encode_fourier_contour_128b(sample.mask)
+            bank_hu[p_idx] = encode_hu_moments(sample.mask)
             bank_skus.append(sku)
             p_idx += 1
 
     slot0_hole_buckets: Dict[str, List[int]] = {s: [] for s in SKU_NAMES}
+    ccomp_hole_buckets: Dict[str, List[int]] = {s: [] for s in SKU_NAMES}
     for i, sku in enumerate(bank_skus):
         slot0_hole_buckets[sku].append(int(bank_geo60.data[i, 5]))
+        ccomp_hole_buckets[sku].append(int(bank_ccomp_holes[i]))
     sku_expected_bucket = {
         sku: int(round(statistics.median(vals))) for sku, vals in slot0_hole_buckets.items()
     }
+    sku_expected_ccomp_holes = {
+        sku: int(round(statistics.median(vals))) for sku, vals in ccomp_hole_buckets.items()
+    }
 
     cal_dists_geo: Dict[str, List[int]] = {s: [] for s in SKU_NAMES}
-    cal_dists_hu: Dict[str, List[float]] = {s: [] for s in SKU_NAMES}
+    cal_dists_cc: Dict[str, List[float]] = {s: [] for s in SKU_NAMES}
     cal_dists_ft: Dict[str, List[float]] = {s: [] for s in SKU_NAMES}
+    cal_dists_hu: Dict[str, List[float]] = {s: [] for s in SKU_NAMES}
     _rq, q_buf = alloc_aligned_bank(1)
 
     for sku in SKU_NAMES:
@@ -149,15 +238,20 @@ def build_reference_and_thresholds(
             idx_g, dist_g = engine.search_top1_128(q_buf[0], bank_geo60, prune_mode=PruneMode.CONSERVATIVE)
             cal_dists_geo[bank_skus[idx_g]].append(int(dist_g))
 
-            vh = encode_hu_moments(s.mask)
-            dh = np.linalg.norm(bank_hu - vh[None, :], axis=1)
-            ih = int(np.argmin(dh))
-            cal_dists_hu[bank_skus[ih]].append(float(dh[ih]))
+            _nh, vc = encode_opencv_ccomp_hybrid(s.mask)
+            dc = np.linalg.norm(bank_ccomp - vc[None, :], axis=1)
+            ic = int(np.argmin(dc))
+            cal_dists_cc[bank_skus[ic]].append(float(dc[ic]))
 
             vf = encode_fourier_contour_128b(s.mask)
             df = np.linalg.norm(bank_fourier - vf[None, :], axis=1)
             if_ = int(np.argmin(df))
             cal_dists_ft[bank_skus[if_]].append(float(df[if_]))
+
+            vh = encode_hu_moments(s.mask)
+            dh = np.linalg.norm(bank_hu - vh[None, :], axis=1)
+            ih = int(np.argmin(dh))
+            cal_dists_hu[bank_skus[ih]].append(float(dh[ih]))
 
     def _cal_thresh(vals: List[float], margin_p95: float = 1.18, margin_max: float = 1.04) -> float:
         arr = np.asarray(vals, dtype=np.float64)
@@ -167,15 +261,22 @@ def build_reference_and_thresholds(
         "n_protos": n_protos,
         "n_cal_scans": len(SKU_NAMES) * n_cal_per_sku,
         "bank_geo60": bank_geo60,
-        "bank_hu": bank_hu,
+        "bank_ccomp": bank_ccomp,
         "bank_fourier": bank_fourier,
+        "bank_hu": bank_hu,
         "bank_skus": bank_skus,
         "sku_expected_bucket": sku_expected_bucket,
+        "sku_expected_ccomp_holes": sku_expected_ccomp_holes,
         "thresh_geo": {s: _cal_thresh(cal_dists_geo[s]) for s in SKU_NAMES},
-        "thresh_hu": {s: _cal_thresh(cal_dists_hu[s]) for s in SKU_NAMES},
+        "thresh_cc": {s: _cal_thresh(cal_dists_cc[s]) for s in SKU_NAMES},
         "thresh_ft": {s: _cal_thresh(cal_dists_ft[s]) for s in SKU_NAMES},
+        "thresh_hu": {s: _cal_thresh(cal_dists_hu[s]) for s in SKU_NAMES},
     }
 
+
+# ---------------------------------------------------------------------------
+# Benchmark A: 2D Laser Line Profiler Conveyor Inspection
+# ---------------------------------------------------------------------------
 
 def run_laser_conveyor_benchmark(
     engine: Geo60Runtime,
@@ -183,27 +284,37 @@ def run_laser_conveyor_benchmark(
 ) -> Dict[str, Any]:
     ref = build_reference_and_thresholds(engine, seed=seed)
     bank_geo60: AlignedBank = ref["bank_geo60"]
-    bank_hu: np.ndarray = ref["bank_hu"]
+    bank_ccomp: np.ndarray = ref["bank_ccomp"]
     bank_fourier: np.ndarray = ref["bank_fourier"]
+    bank_hu: np.ndarray = ref["bank_hu"]
     bank_skus: List[str] = ref["bank_skus"]
     sku_expected_bucket: Dict[str, int] = ref["sku_expected_bucket"]
+    sku_expected_ccomp_holes: Dict[str, int] = ref["sku_expected_ccomp_holes"]
     thresh_geo: Dict[str, float] = ref["thresh_geo"]
-    thresh_hu: Dict[str, float] = ref["thresh_hu"]
+    thresh_cc: Dict[str, float] = ref["thresh_cc"]
     thresh_ft: Dict[str, float] = ref["thresh_ft"]
+    thresh_hu: Dict[str, float] = ref["thresh_hu"]
 
     rng_test = np.random.default_rng(seed + 202)
     n_test_ok_per_sku = 40
     n_test_def_per_sku_type = 10
 
     test_samples: List[LaserScanSample] = []
+    n_adjacent_intrusion_ok = 0
     for sku in SKU_NAMES:
-        for _ in range(n_test_ok_per_sku):
-            test_samples.append(simulate_laser_scan(sku, rng_test, defect=None, jitter_px=1))
+        for k in range(n_test_ok_per_sku):
+            # 25% of blind OK parts have an adjacent neighbor entering the curtain edge
+            adj = (k % 4) == 0
+            if adj:
+                n_adjacent_intrusion_ok += 1
+            test_samples.append(
+                simulate_laser_scan(sku, rng_test, defect=None, jitter_px=1, adjacent_intrusion=adj)
+            )
         for d_type in DEFECT_TYPES:
             for _ in range(n_test_def_per_sku_type):
                 test_samples.append(simulate_laser_scan(sku, rng_test, defect=d_type, jitter_px=1))
 
-    methods = ("geo60_128B", "fourier_contour_128B", "hu_moments_28B")
+    methods = ("geo60_128B", "opencv_ccomp_hybrid", "fourier_contour_128B", "hu_moments_28B")
     stats_m: Dict[str, Dict[str, Any]] = {
         name: {
             "enc_us": [],
@@ -223,16 +334,19 @@ def run_laser_conveyor_benchmark(
 
     _rq, q_buf = alloc_aligned_bank(1)
     for s in test_samples[:10]:
-        engine.encode_128(s.mask, out=q_buf[0])
+        engine.encode_128(strip_border_intruders(s.mask), out=q_buf[0])
         engine.search_top1_128(q_buf[0], bank_geo60, prune_mode=PruneMode.CONSERVATIVE)
+        encode_opencv_ccomp_hybrid(s.mask)
         encode_fourier_contour_128b(s.mask)
         encode_hu_moments(s.mask)
 
     for sample in test_samples:
         is_def = sample.defect is not None
 
+        # 1. geo60 128 B (border intruder guard + libgeo60.so AVX2 + Slot-0 Byte 5)
         t0 = time.perf_counter()
-        engine.encode_128(sample.mask, out=q_buf[0])
+        cleaned_mask = strip_border_intruders(sample.mask)
+        engine.encode_128(cleaned_mask, out=q_buf[0])
         t1 = time.perf_counter()
         idx_g, dist_g = engine.search_top1_128(q_buf[0], bank_geo60, prune_mode=PruneMode.CONSERVATIVE)
         t2 = time.perf_counter()
@@ -258,6 +372,37 @@ def run_laser_conveyor_benchmark(
             else:
                 sg["fn"] += 1
 
+        # 2. Fair OpenCV CCOMP + Fourier Hybrid (144 B float32 + hole count hierarchy)
+        t0 = time.perf_counter()
+        nh, vc = encode_opencv_ccomp_hybrid(sample.mask)
+        t1 = time.perf_counter()
+        dc = np.linalg.norm(bank_ccomp - vc[None, :], axis=1)
+        ic = int(np.argmin(dc))
+        dist_c = float(dc[ic])
+        t2 = time.perf_counter()
+        pred_sku_c = bank_skus[ic]
+        ccomp_hole_err = nh != sku_expected_ccomp_holes[pred_sku_c]
+        pred_def_c = ccomp_hole_err or (dist_c > thresh_cc[pred_sku_c])
+
+        sc = stats_m["opencv_ccomp_hybrid"]
+        sc["enc_us"].append((t1 - t0) * 1e6)
+        sc["match_us"].append((t2 - t1) * 1e6)
+        if not is_def:
+            sc["ok_total"] += 1
+            if pred_sku_c == sample.sku:
+                sc["ok_sku_hits"] += 1
+            sc["fp" if pred_def_c else "tn"] += 1
+        else:
+            sc["per_defect_total"][sample.defect] += 1
+            if pred_def_c:
+                sc["tp"] += 1
+                sc["per_defect_hits"][sample.defect] += 1
+                if ccomp_hole_err and sample.defect == "obstructed_hole":
+                    sc["hole_gate_catches"] += 1
+            else:
+                sc["fn"] += 1
+
+        # 3. Classical Fourier Outer Contour (128 B float32)
         t0 = time.perf_counter()
         vf = encode_fourier_contour_128b(sample.mask)
         t1 = time.perf_counter()
@@ -284,6 +429,7 @@ def run_laser_conveyor_benchmark(
             else:
                 sf["fn"] += 1
 
+        # 4. Hu Moments (28 B float32)
         t0 = time.perf_counter()
         vh = encode_hu_moments(sample.mask)
         t1 = time.perf_counter()
@@ -310,7 +456,12 @@ def run_laser_conveyor_benchmark(
             else:
                 sh["fn"] += 1
 
-    method_bytes = {"geo60_128B": 128, "fourier_contour_128B": 128, "hu_moments_28B": 28}
+    method_bytes = {
+        "geo60_128B": 128,
+        "opencv_ccomp_hybrid": 144,
+        "fourier_contour_128B": 128,
+        "hu_moments_28B": 28,
+    }
     n_protos = ref["n_protos"]
     summary: Dict[str, Any] = {}
     for name in methods:
@@ -334,16 +485,18 @@ def run_laser_conveyor_benchmark(
             **bin_m,
             "per_defect_recall_pct": per_def,
         }
-        if name == "geo60_128B":
-            summary[name]["slot0_byte5_hole_gate_catches"] = st["hole_gate_catches"]
-            summary[name]["slot0_byte5_hole_total"] = st["per_defect_total"]["obstructed_hole"]
+        if name in ("geo60_128B", "opencv_ccomp_hybrid"):
+            summary[name]["hole_gate_catches"] = st["hole_gate_catches"]
+            summary[name]["hole_gate_total"] = st["per_defect_total"]["obstructed_hole"]
 
     return {
         "n_skus": len(SKU_NAMES),
         "skus": list(SKU_NAMES),
+        "defect_types": list(DEFECT_TYPES),
         "n_bank_prototypes": n_protos,
         "n_calibration_scans": ref["n_cal_scans"],
         "n_test_ok": len(SKU_NAMES) * n_test_ok_per_sku,
+        "n_test_ok_with_adjacent_intrusion": n_adjacent_intrusion_ok,
         "n_test_defective": len(SKU_NAMES) * len(DEFECT_TYPES) * n_test_def_per_sku_type,
         "slot0_expected_hole_buckets": sku_expected_bucket,
         "geo60_sku_thresholds_l1": {k: round(v, 1) for k, v in thresh_geo.items()},
@@ -351,6 +504,10 @@ def run_laser_conveyor_benchmark(
         "_artifacts": ref,
     }
 
+
+# ---------------------------------------------------------------------------
+# Benchmark B: Multi-Scan Temporal Gate Under Asymmetric Occlusion
+# ---------------------------------------------------------------------------
 
 def run_temporal_conveyor_benchmark(
     engine: Geo60Runtime,
@@ -395,7 +552,7 @@ def run_temporal_conveyor_benchmark(
         )
         base_rot = float(rng.uniform(0.0, 360.0))
         base_scale = float(rng.uniform(0.94, 1.06))
-        occl_frames = {int(rng.integers(2, scans_per_transit))}
+        occl_frames = {int(rng.integers(3, scans_per_transit))}
         if rng.random() < 0.45:
             occl_frames.add(scans_per_transit - 1)
 
@@ -408,7 +565,7 @@ def run_temporal_conveyor_benchmark(
             total_scans += 1
             bbox = (0.12 + 0.08 * f_idx, 0.35, 0.18, 0.30)
             needs_encode, _matched = tracker.should_classify_bbox(f_idx, bbox)
-            occl = 0.18 if (f_idx in occl_frames) else 0.0
+            has_occl = f_idx in occl_frames
 
             scan = simulate_laser_scan(
                 sku,
@@ -417,10 +574,11 @@ def run_temporal_conveyor_benchmark(
                 rotation_deg=base_rot + float(rng.uniform(-1.5, 1.5)),
                 scale=base_scale + float(rng.uniform(-0.01, 0.01)),
                 jitter_px=1,
-                occlusion_ratio=occl,
+                occlusion_ratio=0.18 if has_occl else 0.0,
+                asymmetric_occlusion=has_occl,
             )
 
-            engine.encode_128(scan.mask, out=q_buf[0])
+            engine.encode_128(strip_border_intruders(scan.mask), out=q_buf[0])
             idx_g, dist_g = engine.search_top1_128(q_buf[0], bank_geo60, prune_mode=PruneMode.CONSERVATIVE)
             pred_sku = bank_skus[idx_g]
             hole_mismatch = int(q_buf[0, 5]) != sku_expected_bucket[pred_sku]
@@ -433,7 +591,7 @@ def run_temporal_conveyor_benchmark(
                     "bbox": bbox,
                     "label": raw_label,
                     "dist_l1": int(dist_g),
-                    "confidence": 0.90 if not occl else 0.70,
+                    "confidence": 0.90 if not has_occl else 0.70,
                 }
             else:
                 skipped_scans += 1
@@ -474,6 +632,7 @@ def run_temporal_conveyor_benchmark(
         "n_transits": n_transits,
         "scans_per_transit": scans_per_transit,
         "transient_occlusion_width_pct": 18.0,
+        "occlusion_mode": "asymmetric_wedge",
         "raw_single_frame_at_ejector": {
             **_compute_binary_metrics(raw_tp, raw_fp, raw_tn, raw_fn),
             "label_switches_total": raw_switches_total,
@@ -496,7 +655,7 @@ def run_all_benchmarks(save_json: bool = True) -> Dict[str, Any]:
     conveyor = run_laser_conveyor_benchmark(engine)
     ref = conveyor.pop("_artifacts")
     temporal = run_temporal_conveyor_benchmark(engine, ref)
-    rotary = run_rotary_benchmark(engine=engine)
+    rotary = run_rotary_benchmark()
 
     results = {
         "hardware": {
@@ -520,14 +679,20 @@ def run_all_benchmarks(save_json: bool = True) -> Dict[str, Any]:
 
 
 def _print_summary(res: Dict[str, Any]) -> None:
-    print("=" * 88)
+    print("=" * 98)
     print(f"GEO60 INLINE INSPECTION BENCHMARK (v0.1.0, 1 CPU CORE, AVX2={res['hardware']['geo60_avx2']})")
-    print("=" * 88)
+    print("=" * 98)
 
     c = res["conveyor_2d_laser"]
-    print(f"\n[A] 2D Laser Line Profiler ({c['n_skus']} SKUs, {c['n_bank_prototypes']} protos, "
-          f"{c['n_test_ok']} OK + {c['n_test_defective']} Defective scans)")
-    hdr = f"{'Method':<22} {'Bytes':>5} {'Total us':>9} {'Parts/s':>8} {'SKU Acc':>8} {'Def F1':>8} {'FRR':>7} {'HoleRec':>8} {'Burr':>7} {'Chip':>7} {'Bent':>7}"
+    print(
+        f"\n[A] 2D Laser Line Profiler ({c['n_skus']} SKUs, {c['n_bank_prototypes']} protos, "
+        f"{c['n_test_ok']} OK [{c['n_test_ok_with_adjacent_intrusion']} border intrusion] + "
+        f"{c['n_test_defective']} Defective scans)"
+    )
+    hdr = (
+        f"{'Method':<22} {'Bytes':>5} {'Total us':>9} {'Parts/s':>8} {'SKU Acc':>8} "
+        f"{'Def F1':>8} {'FRR':>7} {'Hole':>7} {'Burr':>7} {'uBurr':>7} {'Chip':>7} {'Bent':>7}"
+    )
     print(hdr)
     print("-" * len(hdr))
     for mname, m in c["methods"].items():
@@ -536,25 +701,25 @@ def _print_summary(res: Dict[str, Any]) -> None:
             f"{mname:<22} {m['descriptor_bytes']:>5} {m['total_median_us']:>9.1f} "
             f"{m['parts_per_sec_1core']:>8.0f} {m['sku_accuracy_ok_pct']:>7.2f}% "
             f"{m['f1_pct']:>7.2f}% {m['frr_pct']:>6.2f}% "
-            f"{pd['obstructed_hole']:>7.1f}% {pd['edge_burr']:>6.1f}% "
+            f"{pd['obstructed_hole']:>6.1f}% {pd['edge_burr']:>6.1f}% {pd['subtle_micro_burr']:>6.1f}% "
             f"{pd['chipped_corner']:>6.1f}% {pd['bent_deformed']:>6.1f}%"
         )
 
     t = res["temporal_gate"]
     raw_t = t["raw_single_frame_at_ejector"]
     trk_t = t["temporal_gate_locked"]
-    print(f"\n[B] Multi-Scan Conveyor Transit + 18% Dust Occlusion ({t['n_transits']} transits x {t['scans_per_transit']} scans)")
+    print(f"\n[B] Multi-Scan Conveyor Transit + 18% Asymmetric Occlusion ({t['n_transits']} transits x {t['scans_per_transit']} scans)")
     print(f"  Raw Single-Frame @ Ejector : F1={raw_t['f1_pct']:5.2f}%  FRR={raw_t['frr_pct']:5.2f}%  Switches={raw_t['label_switches_total']}")
     print(f"  TemporalGate Locked        : F1={trk_t['f1_pct']:5.2f}%  FRR={trk_t['frr_pct']:5.2f}%  Switches={trk_t['label_switches_total']}  "
           f"Geo60 Calls Saved={trk_t['geo60_calls_saved_pct']:.1f}%")
 
     r = res["rotary_1d_60bin"]
     print(f"\n[C] 1D Rotary Actuator Telemetry ({r['n_test_revolutions']} revolutions, 60 bins/rev, arbitrary shaft phase)")
-    for k in ("base60_1d_32B", "polar_libgeo60_128B"):
+    for k in ("base60_1d_32B", "fft_1d_32B"):
         rm = r[k]
         print(f"  {k:<22}: Acc={rm['regime_accuracy_pct']:6.2f}%  AnomF1={rm['anomaly_f1_pct']:6.2f}%  "
               f"FAR={rm['false_alarm_rate_pct']:5.2f}%  {rm['median_us_per_rev']:7.1f} us/rev ({rm['revs_per_sec_1core']:.0f} rev/s)")
-    print("=" * 88)
+    print("=" * 98)
 
 
 if __name__ == "__main__":

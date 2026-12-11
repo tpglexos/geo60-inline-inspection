@@ -9,13 +9,15 @@ factory-floor perturbations:
   - Arbitrary conveyor belt rotation (0..360 deg)
   - Sensor stand-off / scale drift (+-8%)
   - Laser scanline quantization & row-trigger jitter (1-2 px)
-  - Optional transient clamp / dust partial occlusion
+  - Optional adjacent-part border intrusion at the optical curtain edge
+  - Optional symmetric or asymmetric transient clamp / dust partial occlusion
 
-Injects 4 realistic manufacturing defects:
-  - `obstructed_hole` : clogged or unpunched internal bore
-  - `edge_burr`       : sharp stamping flash / burr protrusion on outer edge
-  - `chipped_corner`  : fractured / missing outer corner chunk
-  - `bent_deformed`   : warped / sheared part geometry
+Injects 5 realistic manufacturing defects:
+  - `obstructed_hole`  : clogged or unpunched internal bore
+  - `edge_burr`        : pronounced stamping flash / burr protrusion
+  - `subtle_micro_burr`: small sharp burr near 1-2 px scanline quantization noise floor
+  - `chipped_corner`   : fractured / missing outer corner chunk
+  - `bent_deformed`    : warped / sheared part geometry
 """
 from __future__ import annotations
 
@@ -36,7 +38,13 @@ SKU_SPECS: Dict[str, Dict[str, int]] = {
 }
 
 SKU_NAMES: Tuple[str, ...] = tuple(SKU_SPECS.keys())
-DEFECT_TYPES: Tuple[str, ...] = ("obstructed_hole", "edge_burr", "chipped_corner", "bent_deformed")
+DEFECT_TYPES: Tuple[str, ...] = (
+    "obstructed_hole",
+    "edge_burr",
+    "subtle_micro_burr",
+    "chipped_corner",
+    "bent_deformed",
+)
 
 
 @dataclass(frozen=True)
@@ -47,6 +55,8 @@ class LaserScanSample:
     rotation_deg: float
     scale: float
     expected_holes: int
+    adjacent_intrusion: bool = False
+    asymmetric_occlusion: bool = False
 
 
 def _draw_nominal_sku(sku: str, size: int = 256) -> Tuple[np.ndarray, List[Tuple[int, int, int]]]:
@@ -118,6 +128,33 @@ def _draw_nominal_sku(sku: str, size: int = 256) -> Tuple[np.ndarray, List[Tuple
     return m, holes
 
 
+def _inject_burr(
+    out: np.ndarray,
+    rng: np.random.Generator,
+    len_range: Tuple[float, float],
+    half_w_range: Tuple[float, float],
+) -> None:
+    """Attach a triangular stamping burr spur along an outward normal of the outer contour."""
+    h, w = out.shape
+    cnts, _ = cv2.findContours(out, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not cnts:
+        return
+    outer = max(cnts, key=cv2.contourArea).reshape(-1, 2)
+    idx = int(rng.integers(0, len(outer)))
+    px, py = int(outer[idx, 0]), int(outer[idx, 1])
+    cx, cy = w * 0.5, h * 0.5
+    dx, dy = px - cx, py - cy
+    norm = max(1.0, math.hypot(dx, dy))
+    ux, uy = dx / norm, dy / norm
+    nx, ny = -uy, ux
+    burr_len = float(rng.uniform(*len_range))
+    burr_half_w = float(rng.uniform(*half_w_range))
+    tip = (int(round(px + ux * burr_len)), int(round(py + uy * burr_len)))
+    b1 = (int(round(px - ux * 5.0 + nx * burr_half_w)), int(round(py - uy * 5.0 + ny * burr_half_w)))
+    b2 = (int(round(px - ux * 5.0 - nx * burr_half_w)), int(round(py - uy * 5.0 - ny * burr_half_w)))
+    cv2.fillPoly(out, [np.array([b1, b2, tip], dtype=np.int32)], 255)
+
+
 def _inject_defect(
     mask: np.ndarray,
     holes: List[Tuple[int, int, int]],
@@ -138,22 +175,10 @@ def _inject_defect(
             cv2.rectangle(out, (c - 44, c - 16), (c - 10, c + 4), 255, -1)
 
     elif defect == "edge_burr":
-        cnts, _ = cv2.findContours(out, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-        if cnts:
-            outer = max(cnts, key=cv2.contourArea).reshape(-1, 2)
-            idx = int(rng.integers(0, len(outer)))
-            px, py = int(outer[idx, 0]), int(outer[idx, 1])
-            cx, cy = w * 0.5, h * 0.5
-            dx, dy = px - cx, py - cy
-            norm = max(1.0, math.hypot(dx, dy))
-            ux, uy = dx / norm, dy / norm
-            nx, ny = -uy, ux
-            burr_len = float(rng.uniform(22.0, 32.0))
-            burr_half_w = float(rng.uniform(8.0, 12.0))
-            tip = (int(round(px + ux * burr_len)), int(round(py + uy * burr_len)))
-            b1 = (int(round(px - ux * 6.0 + nx * burr_half_w)), int(round(py - uy * 6.0 + ny * burr_half_w)))
-            b2 = (int(round(px - ux * 6.0 - nx * burr_half_w)), int(round(py - uy * 6.0 - ny * burr_half_w)))
-            cv2.fillPoly(out, [np.array([b1, b2, tip], dtype=np.int32)], 255)
+        _inject_burr(out, rng, (22.0, 32.0), (8.0, 12.0))
+
+    elif defect == "subtle_micro_burr":
+        _inject_burr(out, rng, (12.0, 17.0), (5.0, 7.0))
 
     elif defect == "chipped_corner":
         cnts, _ = cv2.findContours(out, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
@@ -183,6 +208,40 @@ def _inject_defect(
     return out
 
 
+def _apply_adjacent_intrusion(scanned: np.ndarray, rng: np.random.Generator) -> None:
+    """
+    Simulate the edge of an adjacent conveyor part peeking cleanly into one outer
+    border of the 256x256 curtain window without touching the centered target part.
+    """
+    h, w = scanned.shape
+    ys, xs = np.nonzero(scanned > 127)
+    if ys.size == 0:
+        return
+    min_x, max_x = int(xs.min()), int(xs.max())
+    min_y, max_y = int(ys.min()), int(ys.max())
+    # Prefer the side with the widest clear gap so the intruder remains a separate border body
+    gaps = [
+        ("left", min_x),
+        ("right", (w - 1) - max_x),
+        ("top", min_y),
+        ("bottom", (h - 1) - max_y),
+    ]
+    side, gap = max(gaps, key=lambda kv: kv[1])
+    if gap < 14:
+        return
+    intr_depth = min(int(rng.integers(8, 16)), gap - 6)
+    span_lo = int(rng.integers(36, 92))
+    span_hi = span_lo + int(rng.integers(48, 84))
+    if side == "left":
+        cv2.rectangle(scanned, (0, span_lo), (intr_depth, min(h - 1, span_hi)), 255, -1)
+    elif side == "right":
+        cv2.rectangle(scanned, (w - 1 - intr_depth, span_lo), (w - 1, min(h - 1, span_hi)), 255, -1)
+    elif side == "top":
+        cv2.rectangle(scanned, (span_lo, 0), (min(w - 1, span_hi), intr_depth), 255, -1)
+    else:
+        cv2.rectangle(scanned, (span_lo, h - 1 - intr_depth), (min(w - 1, span_hi), h - 1), 255, -1)
+
+
 def simulate_laser_scan(
     sku: str,
     rng: np.random.Generator,
@@ -192,13 +251,16 @@ def simulate_laser_scan(
     scale: Optional[float] = None,
     jitter_px: int = 1,
     occlusion_ratio: float = 0.0,
+    asymmetric_occlusion: bool = False,
+    adjacent_intrusion: bool = False,
 ) -> LaserScanSample:
     """
     Simulate one 2D laser line profiler / light curtain scan of a conveyor part:
       1. Canonical SKU geometry (+ optional manufacturing defect).
       2. Arbitrary belt rotation [0..360) and stand-off scale drift (+-8%).
       3. Laser scanline row-trigger jitter (1-2 px) + discrete morphology quantization.
-      4. Optional partial edge dust / clamp occlusion.
+      4. Optional adjacent neighbor part peeking into the outer frame border.
+      5. Optional partial edge dust / clamp occlusion (band or asymmetric wedge).
     """
     m, holes = _draw_nominal_sku(sku, size=256)
     if defect is not None:
@@ -231,16 +293,40 @@ def simulate_laser_scan(
             else:
                 scanned = cv2.dilate(scanned, k3, iterations=1)
 
+    if adjacent_intrusion:
+        _apply_adjacent_intrusion(scanned, rng)
+
     if occlusion_ratio > 0.0:
         ys, xs = np.nonzero(scanned > 127)
         if ys.size > 100:
             y0, y1 = int(ys.min()), int(ys.max())
             x0, x1 = int(xs.min()), int(xs.max())
-            band = max(4, int(round((x1 - x0) * occlusion_ratio)))
-            if rng.random() < 0.5:
-                scanned[y0 : y1 + 1, x0 : x0 + band] = 0
+            w_span = max(1, x1 - x0)
+            h_span = max(1, y1 - y0)
+            band = max(4, int(round(w_span * occlusion_ratio)))
+            if asymmetric_occlusion:
+                # Asymmetric angled clamp/dust wedge biting one corner/edge non-uniformly
+                ymid = y0 + int(round(h_span * float(rng.uniform(0.55, 0.78))))
+                if rng.random() < 0.5:
+                    pts = np.array([
+                        [x0, y0],
+                        [x0 + band + 8, y0],
+                        [x0 + max(3, band // 2), ymid],
+                        [x0, ymid],
+                    ], dtype=np.int32)
+                else:
+                    pts = np.array([
+                        [x1 + 1, y0],
+                        [max(x0, x1 - band - 8), y0],
+                        [max(x0, x1 - max(3, band // 2)), ymid],
+                        [x1 + 1, ymid],
+                    ], dtype=np.int32)
+                cv2.fillPoly(scanned, [pts], 0)
             else:
-                scanned[y0 : y1 + 1, max(x0, x1 - band) : x1 + 1] = 0
+                if rng.random() < 0.5:
+                    scanned[y0 : y1 + 1, x0 : x0 + band] = 0
+                else:
+                    scanned[y0 : y1 + 1, max(x0, x1 - band) : x1 + 1] = 0
 
     return LaserScanSample(
         sku=sku,
@@ -249,4 +335,6 @@ def simulate_laser_scan(
         rotation_deg=deg,
         scale=sc,
         expected_holes=SKU_SPECS[sku]["expected_holes"],
+        adjacent_intrusion=adjacent_intrusion,
+        asymmetric_occlusion=asymmetric_occlusion,
     )

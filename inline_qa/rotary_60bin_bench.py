@@ -11,21 +11,18 @@ stepper / BLDC motor phase-current & encoder-error waveforms across 4 physical r
   - `torque_drop_incipient` : asymmetric 1st+3rd harmonic load droop & phase lag
   - `bearing_eccentricity`  : 2nd+4th harmonic radial-runout modulation
 
-Evaluates BOTH:
-  1. Pure-integer Base-60 Q15 1D harmonic signature (32 B uint8, flat L1, shift-invariant).
-  2. Closed polar-curve projection `r(theta_i)` -> native `libgeo60.so` (128 B AVX2).
+Compares two 32-byte shift-invariant 1D extractors directly on 1D waveforms:
+  1. `base60_1d_32B`: Pure-integer Base-60 Q15 harmonic + slew signature (32 B uint8, L1).
+  2. `fft_1d_32B`   : Classical `np.fft.rfft` float32 baseline matched to 32 B (8 x float32, L2).
 """
 from __future__ import annotations
 
 import math
 import statistics
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
-import cv2
 import numpy as np
-
-from geo60_runtime import AlignedBank, Geo60Runtime, PruneMode, alloc_aligned_bank
 
 ROTARY_CLASSES: Tuple[str, ...] = (
     "nominal",
@@ -106,109 +103,120 @@ def encode_rotary_base60_q15(sig60: np.ndarray) -> np.ndarray:
     return out
 
 
-def rotary_60bin_to_polar_mask(sig60: np.ndarray, size: int = 256) -> np.ndarray:
-    """Project a 60-bin periodic revolution waveform into a closed 2D polar silhouette for `libgeo60.so`."""
-    c = size * 0.5
-    s_norm = sig60 / max(1e-6, float(np.mean(sig60)))
-    radii = np.clip(s_norm * 72.0, 18.0, 112.0)
-    xs = np.rint(c + radii * np.cos(_THETA60)).astype(np.int32)
-    ys = np.rint(c + radii * np.sin(_THETA60)).astype(np.int32)
-    pts = np.stack([xs, ys], axis=1)
-    m = np.zeros((size, size), dtype=np.uint8)
-    cv2.fillPoly(m, [pts], 255)
-    return m
+def encode_fft_1d_32b(sig60: np.ndarray) -> np.ndarray:
+    """
+    Classical 1D real-FFT baseline in float32 matched to the 32-byte budget (8 x float32 = 32 B):
+      - [0..5]: normalized rfft magnitudes for harmonics k=1..6
+      - [6]   : RMS band energy across harmonics k=7..15
+      - [7]   : overall AC RMS / DC ratio
+    """
+    s = np.asarray(sig60, dtype=np.float32)
+    mean_v = float(np.mean(s))
+    dc = max(1e-4, abs(mean_v))
+    ac = s - np.float32(mean_v)
+    spec = np.abs(np.fft.rfft(ac)) / (np.float32(dc) * np.float32(len(s)))
+
+    out = np.empty(8, dtype=np.float32)
+    out[0:6] = spec[1:7]
+    out[6] = np.float32(math.sqrt(float(np.mean(spec[7:16] ** 2))))
+    out[7] = np.float32(math.sqrt(float(np.mean(ac ** 2))) / dc)
+    return out
 
 
-def run_rotary_benchmark(
-    engine: Optional[Geo60Runtime] = None,
-    seed: int = 2026,
-) -> Dict[str, object]:
-    """Evaluate 1D Base-60 Q15 (32 B) and Polar->libgeo60 (128 B AVX2) on 400 test revolutions."""
+def run_rotary_benchmark(seed: int = 2026) -> Dict[str, object]:
+    """Evaluate 1D Base-60 Q15 (32 B uint8 L1) vs float32 rfft (32 B L2) on 400 test revolutions."""
     rng = np.random.default_rng(seed)
-    eng = engine if engine is not None else Geo60Runtime()
 
     ref_labels: List[int] = []
-    ref_1d: List[np.ndarray] = []
-    ref_128 = AlignedBank(len(ROTARY_CLASSES) * 10)
-    idx_b = 0
+    ref_b60: List[np.ndarray] = []
+    ref_fft: List[np.ndarray] = []
     for cid, cname in enumerate(ROTARY_CLASSES):
         for _ in range(10):
             w = synthesize_rotary_60bin(cname, rng)
             ref_labels.append(cid)
-            ref_1d.append(encode_rotary_base60_q15(w))
-            pmask = rotary_60bin_to_polar_mask(w)
-            eng.encode_128(pmask, out=ref_128.data[idx_b])
-            idx_b += 1
+            ref_b60.append(encode_rotary_base60_q15(w))
+            ref_fft.append(encode_fft_1d_32b(w))
 
-    ref_1d_i16 = np.vstack(ref_1d).astype(np.int16)
+    ref_b60_i16 = np.vstack(ref_b60).astype(np.int16)
+    ref_fft_f32 = np.vstack(ref_fft).astype(np.float32)
     ref_labels_arr = np.asarray(ref_labels, dtype=np.int32)
 
+    # Warmup
+    for _ in range(10):
+        w0 = synthesize_rotary_60bin("nominal", rng)
+        encode_rotary_base60_q15(w0)
+        encode_fft_1d_32b(w0)
+
     n_per_cls = 100
-    hits_1d = 0
-    hits_128 = 0
-    anom_tp_1d = anom_fp_1d = anom_fn_1d = 0
-    anom_tp_128 = anom_fp_128 = anom_fn_128 = 0
-    lat_1d_us: List[float] = []
-    lat_128_us: List[float] = []
-    _rq, q128 = alloc_aligned_bank(1)
+    hits_b60 = 0
+    hits_fft = 0
+    anom_tp_b60 = anom_fp_b60 = anom_fn_b60 = 0
+    anom_tp_fft = anom_fp_fft = anom_fn_fft = 0
+    lat_b60_us: List[float] = []
+    lat_fft_us: List[float] = []
 
     for cid, cname in enumerate(ROTARY_CLASSES):
         is_anom = cid != 0
         for _ in range(n_per_cls):
             w = synthesize_rotary_60bin(cname, rng)
 
+            # Method 1: Pure-integer Base-60 Q15 1D (32 B uint8, flat L1)
             t0 = time.perf_counter()
-            v1d = encode_rotary_base60_q15(w).astype(np.int16)
-            d1d = np.abs(ref_1d_i16 - v1d[None, :]).sum(axis=1, dtype=np.int32)
-            pred_1d = int(ref_labels_arr[int(np.argmin(d1d))])
-            lat_1d_us.append((time.perf_counter() - t0) * 1e6)
-            if pred_1d == cid:
-                hits_1d += 1
-            pred_anom_1d = pred_1d != 0
-            if is_anom and pred_anom_1d:
-                anom_tp_1d += 1
-            elif (not is_anom) and pred_anom_1d:
-                anom_fp_1d += 1
-            elif is_anom and (not pred_anom_1d):
-                anom_fn_1d += 1
+            vb = encode_rotary_base60_q15(w).astype(np.int16)
+            db = np.abs(ref_b60_i16 - vb[None, :]).sum(axis=1, dtype=np.int32)
+            pred_b60 = int(ref_labels_arr[int(np.argmin(db))])
+            lat_b60_us.append((time.perf_counter() - t0) * 1e6)
+            if pred_b60 == cid:
+                hits_b60 += 1
+            pred_anom_b60 = pred_b60 != 0
+            if is_anom and pred_anom_b60:
+                anom_tp_b60 += 1
+            elif (not is_anom) and pred_anom_b60:
+                anom_fp_b60 += 1
+            elif is_anom and (not pred_anom_b60):
+                anom_fn_b60 += 1
 
+            # Method 2: Classical float32 rfft 1D (32 B float32, L2)
             t0 = time.perf_counter()
-            pmask = rotary_60bin_to_polar_mask(w)
-            eng.encode_128(pmask, out=q128[0])
-            bidx, _bdist = eng.search_top1_128(q128[0], ref_128, prune_mode=PruneMode.CONSERVATIVE)
-            pred_128 = int(ref_labels_arr[bidx])
-            lat_128_us.append((time.perf_counter() - t0) * 1e6)
-            if pred_128 == cid:
-                hits_128 += 1
-            pred_anom_128 = pred_128 != 0
-            if is_anom and pred_anom_128:
-                anom_tp_128 += 1
-            elif (not is_anom) and pred_anom_128:
-                anom_fp_128 += 1
-            elif is_anom and (not pred_anom_128):
-                anom_fn_128 += 1
+            vf = encode_fft_1d_32b(w)
+            df = np.linalg.norm(ref_fft_f32 - vf[None, :], axis=1)
+            pred_fft = int(ref_labels_arr[int(np.argmin(df))])
+            lat_fft_us.append((time.perf_counter() - t0) * 1e6)
+            if pred_fft == cid:
+                hits_fft += 1
+            pred_anom_fft = pred_fft != 0
+            if is_anom and pred_anom_fft:
+                anom_tp_fft += 1
+            elif (not is_anom) and pred_anom_fft:
+                anom_fp_fft += 1
+            elif is_anom and (not pred_anom_fft):
+                anom_fn_fft += 1
 
     total = len(ROTARY_CLASSES) * n_per_cls
-    f1_1d = (2.0 * anom_tp_1d) / max(1.0, 2.0 * anom_tp_1d + anom_fp_1d + anom_fn_1d)
-    f1_128 = (2.0 * anom_tp_128) / max(1.0, 2.0 * anom_tp_128 + anom_fp_128 + anom_fn_128)
+    f1_b60 = (2.0 * anom_tp_b60) / max(1.0, 2.0 * anom_tp_b60 + anom_fp_b60 + anom_fn_b60)
+    f1_fft = (2.0 * anom_tp_fft) / max(1.0, 2.0 * anom_tp_fft + anom_fp_fft + anom_fn_fft)
 
     return {
         "n_test_revolutions": total,
         "regimes": list(ROTARY_CLASSES),
         "base60_1d_32B": {
             "bytes": 32,
-            "regime_accuracy_pct": round(100.0 * hits_1d / total, 2),
-            "anomaly_f1_pct": round(100.0 * f1_1d, 2),
-            "false_alarm_rate_pct": round(100.0 * anom_fp_1d / n_per_cls, 2),
-            "median_us_per_rev": round(statistics.median(lat_1d_us), 2),
-            "revs_per_sec_1core": round(1e6 / max(1e-3, statistics.median(lat_1d_us)), 1),
+            "dtype": "uint8",
+            "metric": "L1_integer",
+            "regime_accuracy_pct": round(100.0 * hits_b60 / total, 2),
+            "anomaly_f1_pct": round(100.0 * f1_b60, 2),
+            "false_alarm_rate_pct": round(100.0 * anom_fp_b60 / n_per_cls, 2),
+            "median_us_per_rev": round(statistics.median(lat_b60_us), 2),
+            "revs_per_sec_1core": round(1e6 / max(1e-3, statistics.median(lat_b60_us)), 1),
         },
-        "polar_libgeo60_128B": {
-            "bytes": 128,
-            "regime_accuracy_pct": round(100.0 * hits_128 / total, 2),
-            "anomaly_f1_pct": round(100.0 * f1_128, 2),
-            "false_alarm_rate_pct": round(100.0 * anom_fp_128 / n_per_cls, 2),
-            "median_us_per_rev": round(statistics.median(lat_128_us), 2),
-            "revs_per_sec_1core": round(1e6 / max(1e-3, statistics.median(lat_128_us)), 1),
+        "fft_1d_32B": {
+            "bytes": 32,
+            "dtype": "float32",
+            "metric": "L2_euclidean",
+            "regime_accuracy_pct": round(100.0 * hits_fft / total, 2),
+            "anomaly_f1_pct": round(100.0 * f1_fft, 2),
+            "false_alarm_rate_pct": round(100.0 * anom_fp_fft / n_per_cls, 2),
+            "median_us_per_rev": round(statistics.median(lat_fft_us), 2),
+            "revs_per_sec_1core": round(1e6 / max(1e-3, statistics.median(lat_fft_us)), 1),
         },
     }

@@ -2,30 +2,30 @@
 
 [![Zero GPU](https://img.shields.io/badge/Compute-1%20CPU%20Core%20(AVX2)-00E5FF?style=flat-square)](#measured-1-core-cpu-benchmarks)
 [![Descriptor](https://img.shields.io/badge/Descriptor-128%20Bytes%20(L1d)-00E676?style=flat-square)](#architecture-laser-curtain--cpu-no-gpu)
-[![Defect F1](https://img.shields.io/badge/Defect%20F1-99.37%25%20%7C%200.42%25%20FRR-FFB300?style=flat-square)](#a-2d-laser-line-profiler-conveyor-inspection)
+[![Defect F1](https://img.shields.io/badge/Defect%20F1-96.04%25%20%7C%200.83%25%20FRR-FFB300?style=flat-square)](#a-2d-laser-line-profiler-conveyor-inspection)
 [![License](https://img.shields.io/badge/License-MIT%20%2B%20Eval%20Binary-A584F5?style=flat-square)](#license)
 
-**Deterministic 2D laser-profiler part inspection and 60-bin rotary actuator diagnostics on a single x86 CPU core — no GPU, no deep-learning retraining, and `9.0 KiB` total model RAM.**
+**Deterministic 2D laser-profiler part inspection (`libgeo60.so`, 128 B AVX2) and 1D 60-bin rotary actuator diagnostics (`base60_1d_32B`, 32 B integer Q15) on a single x86 CPU core — no GPU, no deep-learning retraining, and `9.0 KiB` reference RAM.**
 
 <p align="center">
   <img src="docs/media/laser_conveyor_preview.gif" alt="Geo60 Inline Laser Conveyor Inspection Preview" width="900"/>
 </p>
 
 > **What you are seeing above (driven live by `bin/linux-x86_64/libgeo60.so`):**
-> 1. **Part #1 (`bracket_2hole`, Nominal + 18% Dust Cloud):** Locks `PASS` in 3 scans and skips redundant encoder calls (`CPU SAVED`). When airborne dust sweeps across the laser curtain, raw single-frame logic triggers a false reject — while the **Temporal Gate** stays `LOCKED · EJECTOR SAFE`.
+> 1. **Part #1 (`bracket_2hole`, Nominal + 18% Asymmetric Dust):** Locks `PASS` in 3 scans and skips redundant encoder calls (`CPU SAVED`). When an asymmetric dust wedge crosses the laser curtain, raw single-frame logic triggers a false reject — while the **Temporal Gate** stays `LOCKED | EJECTOR SAFE`.
 > 2. **Part #2 (`hinge_plate`, Obstructed Bore):** **Slot-0 Byte 5** (`hole_bucket`) flags `2/3 holes` in 1 CPU cycle and fires the pneumatic air-jet into the reject bin.
 > 3. **Part #3 (`cam_gear`, Stamping Edge Burr):** Hole topology passes (`1/1`), but the `128 B` AVX2 L1 distance spikes (`d1 > threshold`) and triggers ejection.
 
 ---
 
-## Why `geo60` for Inline Inspection?
+## Why `geo60` + Base-60 Fixed-Point for Inline Inspection?
 
-Pairing a **2D laser line profiler / optical curtain** with **`libgeo60.so` (`128 B` AVX2)** gives a CPU-only inspection pipeline:
+Pairing a **2D laser line profiler / optical curtain** with **`libgeo60.so` (`128 B` AVX2)** provides a deterministic CPU-only 2D inspection pipeline, while **1D periodic shaft signals (`60` bins/rev)** use the native integer **`base60_1d_32B` (`32 B` Q15)** kernel directly without artificial 2D polar image rendering:
 
-- **128-byte descriptor (64-byte aligned):** a `72`-prototype, `6`-SKU reference bank is **`9.0 KiB`**, small enough for L1d cache.
-- **Topological hole gate (`Slot-0 Byte 5`):** catches clogged or unpunched internal bores (`100.0%` recall) where an outer-contour Fourier descriptor is blind (`20.0%`).
-- **Nominal-only calibration:** thresholds are set from nominal OK scans; no defective samples are used.
-- **One CPU core, no GPU:** about `1,000 parts/sec` in the benchmark below.
+- **128-byte 2D descriptor (64-byte aligned):** a `72`-prototype, `6`-SKU reference bank takes **`9.0 KiB`**, resident in L1d cache.
+- **Direct topological hole gate (`Slot-0 Byte 5`):** catches clogged or unpunched internal bores (`100.0%` recall) alongside contour burrs, micro-burrs near the `1–2 px` scanline jitter floor, chips, and bends.
+- **Nominal-only calibration:** per-SKU thresholds are fitted solely on nominal OK parts with zero defect data leakage.
+- **Fair classical vision comparison (`opencv_ccomp_hybrid`):** evaluated head-to-head against a two-level `cv2.RETR_CCOMP` contour-hierarchy + hole-area + Fourier hybrid that also inspects internal cavities (`+8.31` pts F1 and `5.5×` lower FRR for `geo60` under edge burrs, micro-burrs, and `25%` curtain-border neighbor intrusions).
 
 ---
 
@@ -37,11 +37,11 @@ Pairing a **2D laser line profiler / optical curtain** with **`libgeo60.so` (`12
                              ▼
              ┌────────────────────────────────────────────────┐
              │  x86_64 CPU with AVX2 (no GPU)                 │
-             │  • libgeo60.so (128 B bytecode, 9 KiB in L1d)  │
+             │  • Border-intruder guard + libgeo60.so (128 B) │
              │  • Slot-0 Byte 5 hole gate + AVX2 L1 matching  │
              │  • TemporalGateTracker (Class Lock + Entropy)  │
              └───────────────────────┬────────────────────────┘
-                                     │ 24 V Digital I/O / Modbus TCP / OPC-UA
+                                     │ 24 V Digital I/O / fieldbus
                                      ▼
                        [Pneumatic Air-Jet Ejector]
 ```
@@ -77,39 +77,42 @@ python3 render_media.py
 
 ## Measured 1-Core CPU Benchmarks
 
-All figures below are reproducible directly via `python3 run_benchmark.py` (stored in `benchmark_results.json`), locked to **1 CPU thread** (`cv2.setNumThreads(1)`, `AVX2 = True`) with a **strictly held-out nominal calibration split** (zero data leakage).
+All figures below are reproducible directly via `python3 run_benchmark.py` (stored in `benchmark_results.json`), locked to **1 CPU thread** (`cv2.setNumThreads(1)`, `AVX2 = True`) with a **strictly held-out nominal-only calibration split** (zero defect leakage).
 
 ### [A] 2D Laser Line Profiler Conveyor Inspection
 
-- **Test setup:** `6` industrial SKUs (`bracket_2hole`, `notched_washer`, `connector_fork`, `extruded_t_profile`, `hinge_plate`, `cam_gear`), `72` nominal prototypes (`9.0 KiB`), `150` held-out calibration scans, `240` blind OK scans + `240` blind defective scans (`0°..360°` rotation, `±8%` stand-off scale drift, `1–2 px` laser scanline jitter).
+- **Test setup:** `6` industrial SKUs (`bracket_2hole`, `notched_washer`, `connector_fork`, `extruded_t_profile`, `hinge_plate`, `cam_gear`), `72` nominal prototypes (`9.0 KiB`), `150` held-out nominal calibration scans, `240` blind OK scans (**`60`** with adjacent-part curtain border intrusion) + `300` blind defective scans across `5` fault types (`obstructed_hole`, `edge_burr`, `subtle_micro_burr` `12–17 px`, `chipped_corner`, `bent_deformed`), under `0°..360°` rotation, `±8%` scale drift, and `1–2 px` laser scanline jitter.
 
-| Method (1 CPU Core) | Vector Size | Bank RAM | Median Latency | Throughput | SKU Acc (OK) | **Defect F1** | **FRR (False Reject)** | `obstructed_hole` | `edge_burr` | `chipped_corner` | `bent_deformed` |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`geo60` 128 B (`libgeo60.so`)** | **128 B** | **9.0 KiB** | `1,002.6 µs` | **997 /s** | **100.00%** | **99.37%** | **0.42%** | **100.0%** *(60/60)* | **96.7%** | **100.0%** | **100.0%** |
-| **Fourier Contour (`float32` FFT)** | 128 B | 9.0 KiB | `644.8 µs` | 1,551 /s | 100.00% | 81.22% | 5.42% | 20.0% | 86.7% | 81.7% | 100.0% |
-| **Hu Moments (`float32` OpenCV)** | 28 B | 2.0 KiB | `547.0 µs` | 1,828 /s | 95.00% | 35.57% | 2.08% | 31.7% | 20.0% | 26.7% | 10.0% |
+| Method (1 CPU Core) | Vector | Bank RAM | Median Latency | Throughput | SKU Acc (OK) | **Defect F1** | **FRR** | `obstructed_hole` | `edge_burr` | `subtle_micro_burr` | `chipped_corner` | `bent_deformed` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`geo60` 128 B (`libgeo60.so`)** | **128 B** | **9.0 KiB** | `1,152.3 µs` | **868 /s** | **100.00%** | **96.04%** | **0.83%** | **100.0%** *(60/60)* | **91.7%** | **73.3%** | **100.0%** | **100.0%** |
+| **`opencv_ccomp_hybrid` (`RETR_CCOMP` + FFT)** | 144 B | 10.1 KiB | `882.3 µs` | 1,133 /s | 100.00% | 87.73% | 4.58% | **100.0%** *(60/60)* | 66.7% | 53.3% | 85.0% | 100.0% |
+| **Fourier Contour (`float32` FFT)** | 128 B | 9.0 KiB | `630.2 µs` | 1,587 /s | 100.00% | 77.95% | 4.17% | 25.0% | 68.3% | 51.7% | 85.0% | 100.0% |
+| **Hu Moments (`float32` OpenCV)** | 28 B | 2.0 KiB | `581.3 µs` | 1,720 /s | 74.17% | 32.97% | 1.67% | 28.3% | 23.3% | 10.0% | 23.3% | 15.0% |
 
-### [B] Multi-Scan Temporal Gate Under Transient Dust Occlusion
+### [B] Multi-Scan Temporal Gate Under Asymmetric Occlusion
 
-`60` conveyor transits (`7` scans/part) with **18% width transient dust/clamp occlusion** on `1–2` scans per transit (including the final scan before the air-jet in `45%` of transits):
+`60` conveyor transits (`7` scans/part) with **18% width asymmetric wedge occlusion** on `1–2` scans per transit (including the final scan before the air-jet in `45%` of transits):
 
 | Decision Policy at Pneumatic Ejector | Precision | Recall | **Final F1** | **FRR** | Label Switches | `libgeo60.so` Calls Saved |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Raw Single-Frame @ Ejector** | 66.67% | 100.00% | 80.00% | 50.00% | 57 | 0.0% |
-| **`TemporalGateTracker` (`lock_votes=3`)** | **100.00%** | **100.00%** | **100.00%** | **0.00%** | **0** | **52.38%** *(220/420 skipped)* |
+| **Raw Single-Frame @ Ejector** | 63.83% | 100.00% | 77.92% | 56.67% | 65 | 0.0% |
+| **`TemporalGateTracker` (`lock_votes=3`)** | **100.00%** | 90.00% | **94.74%** | **0.00%** | **1** | **51.43%** *(216/420 skipped)* |
 
 ### [C] 1D Rotary Actuator Telemetry (`60` Bins / Revolution)
 
-Exploiting Base-60 exact integer divisors (`60 = 2² × 3 × 5`, `6°/bin`) on `400` periodic shaft revolutions (`nominal`, `midband_resonance`, `torque_drop_incipient`, `bearing_eccentricity`) under arbitrary `0°..360°` shaft phase offset and ADC noise:
+1D periodic motor phase-current / encoder-error waveforms (`400` test revolutions across `nominal`, `midband_resonance`, `torque_drop_incipient`, `bearing_eccentricity` under arbitrary `0°..360°` shaft phase offset and ADC noise) are processed directly in 1D without polar image rasterization:
 
 <p align="center">
-  <img src="docs/media/rotary_60bin_telemetry.png" alt="Base-60 Cyclotomic Rotary Actuator Telemetry" width="900"/>
+  <img src="docs/media/rotary_60bin_telemetry.png" alt="Base-60 1D Rotary Actuator Telemetry" width="900"/>
 </p>
 
-| Method (60 bins/rev, arbitrary phase) | Signature | 4-Regime Acc | **Anomaly F1** | **False Alarm (FAR)** | Median Latency | 1-Core Rate |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`base60_1d_32B` (Integer Q15 Base-60)** | **32 B** | **100.00%** | **100.00%** | **0.00%** | `554.3 µs/rev` | **1,804 rev/s** (`~108k RPM`) |
-| **`polar_libgeo60_128B` (Polar → `libgeo60.so`)** | 128 B | **100.00%** | **100.00%** | **0.00%** | `1,736.6 µs/rev` | **576 rev/s** (`~34.5k RPM`) |
+| Method (60 bins/rev, arbitrary phase) | Signature | Format / Metric | 4-Regime Acc | **Anomaly F1** | **False Alarm (FAR)** | Median Latency | 1-Core Rate |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`base60_1d_32B` (Integer Q15 Base-60)** | **32 B** | `uint8` / integer L1 | **100.00%** | **100.00%** | **0.00%** | `253.1 µs/rev` | **3,952 rev/s** |
+| **`fft_1d_32B` (`rfft` float32)** | 32 B | `float32` / L2 | **100.00%** | **100.00%** | **0.00%** | `168.3 µs/rev` | **5,941 rev/s** |
+
+*Note: Within the same 32-byte budget, `float32` FFT fits only 8 scalars (requiring pooling harmonics `k=7..15` into one band energy value), whereas `uint8` `base60_1d_32B` packs all 15 individual Base-60 harmonics (`k=1..15`) plus 15 slew-rate harmonics (`k=1..15`) and crest/RMS ratios using deterministic integer Q15 arithmetic.*
 
 ---
 
@@ -117,15 +120,15 @@ Exploiting Base-60 exact integer divisors (`60 = 2² × 3 × 5`, `6°/bin`) on `
 
 ```text
 geo60-inline-inspection/
-├── bin/linux-x86_64/libgeo60.so          # Precompiled 128 B AVX2 blackbox binary (Proprietary Eval)
+├── bin/linux-x86_64/libgeo60.so          # Precompiled 128 B AVX2 blackbox binary
 ├── geo60_runtime.py                      # Self-contained ctypes runtime (guaranteed 64 B alignment)
 ├── inline_qa/
-│   ├── laser_line_sim.py                 # 6-SKU 2D laser profiler & 4-defect factory simulator
+│   ├── laser_line_sim.py                 # 6-SKU, 5-defect 2D laser profiler & edge-case simulator
 │   ├── temporal_gate.py                  # Standalone Class-Lock + Shannon Entropy Hold tracker
-│   └── rotary_60bin_bench.py             # 60-bin/rev Base-60 Q15 & polar libgeo60 benchmark
+│   └── rotary_60bin_bench.py             # 60-bin/rev native 1D Base-60 Q15 vs float32 FFT benchmark
 ├── run_benchmark.py                      # Reproducible 1-core benchmark suite -> benchmark_results.json
-├── render_media.py                       # Live libgeo60.so SCADA visual & GIF generator
-├── tests/test_industrial_suite.py        # Standalone unit test suite (6/6 passing)
+├── render_media.py                       # Live SCADA visual & GIF generator
+├── tests/test_industrial_suite.py        # Standalone unit test suite
 ├── docs/
 │   ├── ARCHITECTURE_AND_BENCHMARKS.md    # Architecture, Slot-0, methodology, results, limitations
 │   └── media/                            # Generated PNG dashboards & animated conveyor GIF
