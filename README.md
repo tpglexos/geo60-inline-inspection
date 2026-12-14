@@ -1,9 +1,9 @@
 # `geo60-inline-inspection` — Zero-GPU Industrial Laser QA & 60-Bin Rotary Telemetry (`v0.2.0`)
 
-[![Zero GPU](https://img.shields.io/badge/Compute-1%20CPU%20Core%20(AVX2)-00E5FF?style=flat-square)](#measured-1-core-cpu-benchmarks)
-[![Descriptor](https://img.shields.io/badge/Descriptor-128%20Bytes%20(L1d)-00E676?style=flat-square)](#architecture-laser-curtain--cpu-no-gpu)
-[![Defect F1](https://img.shields.io/badge/Defect%20F1-97.12%25%20%7C%201.67%25%20FRR-FFB300?style=flat-square)](#a-2d-laser-line-profiler-conveyor-inspection)
-[![License](https://img.shields.io/badge/License-MIT%20%2B%20Eval%20Binary-A584F5?style=flat-square)](#license)
+[![ABI: 64B Cache-Aligned](https://img.shields.io/badge/ABI-64B%20Cache--Aligned-58A6FF?style=flat-square&labelColor=0D1117)](#architecture-laser-curtain--cpu-no-gpu)
+[![Compute: CPU-Only / AVX2](https://img.shields.io/badge/Compute-CPU--Only%20%2F%20AVX2-3FB950?style=flat-square&labelColor=0D1117)](#measured-1-core-cpu-benchmarks)
+[![Defect F1: 97.12%](https://img.shields.io/badge/Defect%20F1-97.12%25%20%7C%20478.1%20%C2%B5s-D29922?style=flat-square&labelColor=0D1117)](#a-2d-laser-line-profiler-conveyor-inspection)
+[![License: MIT + Eval Binary](https://img.shields.io/badge/License-MIT%20%2B%20Eval%20Binary-30363D?style=flat-square&labelColor=0D1117)](LICENSE)
 
 **Deterministic 2D laser-profiler part inspection (`libgeo60.so`, 128 B AVX2 + `64 B` single-pass `Geo60EvalResult` with native HF contour metrics) and 1D 60-bin rotary actuator diagnostics (`base60_1d_32B`, 32 B integer Q15) on a single x86 CPU core — `478.1 µs/part` (`2,092 parts/s`), no GPU, and `9.0 KiB` reference RAM.**
 
@@ -11,6 +11,10 @@
 
 - **Unified `64-byte` evaluation core (`Geo60EvalResult`) with native HF contour metrics:** computes `hf_spike_energy_q8`, `perim_hull_ratio_q8`, and `turning_excess_q8` directly on the native ROI outer contour before downsampling, without heap allocation.
 - **Single-core inspection gains & rotary throughput:** **`478.1 µs/part`** (`2,092 parts/s` on 1 CPU core), **`97.12%` single-scan Defect F1** (`83.3%` `subtle_micro_burr` recall, `95.0%` `edge_burr` recall, `100.0%` `obstructed_hole` / `chipped_corner` / `bent_deformed`), **`100.00%` F1 / `0.00%` FRR** multi-scan `TemporalGateTracker`, and **`68.1 µs/rev`** (`14,694 rev/s`) 60-bin 1D rotary telemetry.
+
+<p align="center">
+  <img src="assets/aoi_telemetry_panel.png" alt="Geo60 v0.2.0 Native Contour HF Roughness and 60-Bin Polar Telemetry" width="900"/>
+</p>
 
 <p align="center">
   <img src="docs/media/laser_conveyor_preview.gif" alt="Geo60 Inline Laser Conveyor Inspection Preview" width="900"/>
@@ -36,6 +40,10 @@ Pairing a **2D laser line profiler / optical curtain** with **`libgeo60.so` (`12
 ---
 
 ## Architecture: Laser Curtain + CPU (No GPU)
+
+<p align="center">
+  <img src="assets/geo60_ecosystem_arch.svg" alt="Geo60 Deterministic CPU Ecosystem Architecture" width="900"/>
+</p>
 
 ```text
 [Belt Encoder] ──► [2D Laser Line Profiler / Optical Light Curtain]
@@ -151,3 +159,16 @@ Open-Core dual license — see [`LICENSE`](LICENSE):
 - **Evaluation binary (`bin/linux-x86_64/libgeo60.so`):** Proprietary Evaluation License restricted to non-commercial technical benchmarking over the 6 synthetic demonstration SKUs. Custom domain cartridge compilation from customer CAD drawings or master silhouettes, as well as OEM commercial licenses, are available upon request.
 
 Details on the architecture, methodology and limitations: [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md).
+
+---
+
+## Geo60 Ecosystem (`tpglexos`)
+
+| Repository | Role | License |
+| :--- | :--- | :--- |
+| [**`optic-nerve`**](https://github.com/tpglexos/optic-nerve) | Pure-CPU CCTV perception, `64 B` gate & HUD | MIT + Eval Binary |
+| [**`spatial-ray-solver`**](https://github.com/tpglexos/spatial-ray-solver) | Multi-sensor 3D ray fusion (`17.0 cm` RMSE) | MIT |
+| [**`geo60-inline-inspection`**](https://github.com/tpglexos/geo60-inline-inspection) | Laser QA (`478 µs`, `97.12%` F1) & rotary telemetry | MIT + Eval Binary |
+| [**`geo60-Blackbox`**](https://github.com/tpglexos/geo60-Blackbox) | Core `128 B` bytecode runtime binary | Eval Binary |
+| [**`geo60-discrete-benchmark`**](https://github.com/tpglexos/geo60-discrete-benchmark) | Reproducible `50k` / MPEG-7 / Kimia benchmarks | MIT + Eval Binary |
+| [**`lex-mcp-bridge`**](https://github.com/tpglexos/lex-mcp-bridge) | MCP tool bridge for edge perception | MIT |
