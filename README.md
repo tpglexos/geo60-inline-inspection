@@ -7,6 +7,11 @@
 
 **Deterministic 2D laser-profiler part inspection (`libgeo60.so`, 128 B AVX2 + `64 B` single-pass `Geo60EvalResult` with native HF contour metrics) and 1D 60-bin rotary actuator diagnostics (`base60_1d_32B`, 32 B integer Q15) on a single x86 CPU core — `478.1 µs/part` (`2,092 parts/s`), no GPU, and `9.0 KiB` reference RAM.**
 
+## What's New in `v0.2.0`
+
+- **Unified `64-byte` evaluation core (`Geo60EvalResult`) with native HF contour metrics:** computes `hf_spike_energy_q8`, `perim_hull_ratio_q8`, and `turning_excess_q8` directly on the native ROI outer contour before downsampling, without heap allocation.
+- **Single-core inspection gains & rotary throughput:** **`478.1 µs/part`** (`2,092 parts/s` on 1 CPU core), **`97.12%` single-scan Defect F1** (`83.3%` `subtle_micro_burr` recall, `95.0%` `edge_burr` recall, `100.0%` `obstructed_hole` / `chipped_corner` / `bent_deformed`), **`100.00%` F1 / `0.00%` FRR** multi-scan `TemporalGateTracker`, and **`68.1 µs/rev`** (`14,694 rev/s`) 60-bin 1D rotary telemetry.
+
 <p align="center">
   <img src="docs/media/laser_conveyor_preview.gif" alt="Geo60 Inline Laser Conveyor Inspection Preview" width="900"/>
 </p>
