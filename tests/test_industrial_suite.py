@@ -9,6 +9,7 @@ Run with:
 """
 from __future__ import annotations
 
+import ctypes
 import json
 import unittest
 from pathlib import Path
@@ -16,7 +17,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from geo60_runtime import AlignedBank, Geo60Runtime, PruneMode, alloc_aligned_bank
+from geo60_runtime import AlignedBank, Geo60EvalResult, Geo60Runtime, PruneMode, alloc_aligned_bank
 from inline_qa.laser_line_sim import DEFECT_TYPES, SKU_NAMES, SKU_SPECS, simulate_laser_scan
 from inline_qa.rotary_60bin_bench import (
     ROTARY_CLASSES,
@@ -154,9 +155,72 @@ class TestGeo60InlineInspection(unittest.TestCase):
         raw = temp["raw_single_frame_at_ejector"]
         trk = temp["temporal_gate_locked"]
         self.assertGreater(trk["f1_pct"], raw["f1_pct"])
+        self.assertGreaterEqual(trk["recall_pct"], 96.0)
         self.assertLess(trk["frr_pct"], raw["frr_pct"])
-        self.assertLessEqual(trk["frr_pct"], 5.0)
+        self.assertLessEqual(trk["frr_pct"], 1.0)
         self.assertGreaterEqual(trk["geo60_calls_saved_pct"], 40.0)
+
+    def test_08_eval_unified_cartridge_and_firm_reject_override(self) -> None:
+        self.assertEqual(ctypes.sizeof(Geo60EvalResult), 64)
+        self.assertTrue(self.engine.has_eval_unified)
+        rng = np.random.default_rng(99)
+        for class_idx, sku in enumerate(SKU_NAMES, start=1):
+            s = simulate_laser_scan(sku, rng, defect=None, jitter_px=1)
+            res, code = self.engine.eval_unified(s.mask, bank=None)
+            self.assertEqual(code.shape, (128,))
+            self.assertEqual(int(res.top1_class_id), class_idx)
+            self.assertEqual(int(res.hole_count), SKU_SPECS[sku]["expected_holes"])
+            self.assertGreater(int(res.raw_area), 1000)
+            self.assertGreater(int(res.hull_solidity_q8), 0)
+            self.assertLess(int(res.structural_dist), 250)
+            self.assertGreaterEqual(int(res.perim_hull_ratio_q8), 256)
+            self.assertGreater(int(res.turning_excess_q8), 0)
+
+        # Prior OK lock must ignore an occluded wedge glitch, but break on an unoccluded firm defect
+        tracker = TemporalGateTracker(lock_votes=3, recheck_interval=12, ok_recheck_interval=3)
+        for f in range(3):
+            out = tracker.update(
+                f,
+                [{
+                    "bbox": (0.2 + 0.05 * f, 0.3, 0.2, 0.3),
+                    "label": "OK:bracket_2hole",
+                    "dist_l1": 60,
+                    "confidence": 0.90,
+                    "raw_area": 10000,
+                }],
+            )
+            self.assertEqual(out[0]["stable_label"], "OK:bracket_2hole")
+        self.assertTrue(out[0]["locked"])
+
+        # Occluded glitch (low confidence + area drop) must NOT break OK lock
+        out_occ = tracker.update(
+            3,
+            [{
+                "bbox": (0.35, 0.3, 0.2, 0.3),
+                "label": "REJECT",
+                "dist_l1": 350,
+                "confidence": 0.70,
+                "raw_area": 8100,
+                "hole_mismatch": True,
+                "firm_defect": True,
+            }],
+        )
+        self.assertEqual(out_occ[0]["stable_label"], "OK:bracket_2hole")
+
+        # Centered, unoccluded firm defect overrides OK lock -> REJECT
+        out_firm = tracker.update(
+            4,
+            [{
+                "bbox": (0.40, 0.3, 0.2, 0.3),
+                "label": "REJECT",
+                "dist_l1": 240,
+                "confidence": 0.90,
+                "raw_area": 10150,
+                "hole_mismatch": True,
+                "firm_defect": True,
+            }],
+        )
+        self.assertEqual(out_firm[0]["stable_label"], "REJECT")
 
     def test_06_rotary_60bin_base60_q15_vs_fft_1d(self) -> None:
         rng = np.random.default_rng(123)

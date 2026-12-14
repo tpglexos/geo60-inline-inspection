@@ -36,7 +36,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
-from geo60_runtime import AlignedBank, Geo60Runtime, PruneMode, alloc_aligned_bank
+from geo60_runtime import AlignedBank, Geo60EvalResult, Geo60Runtime, PruneMode, alloc_aligned_bank
 from inline_qa.laser_line_sim import (
     DEFECT_TYPES,
     SKU_NAMES,
@@ -200,11 +200,17 @@ def build_reference_and_thresholds(
     bank_skus: List[str] = []
 
     p_idx = 0
+    bank_holes: List[int] = []
+    bank_areas: Dict[str, List[float]] = {s: [] for s in SKU_NAMES}
+    bank_rgs: Dict[str, List[float]] = {s: [] for s in SKU_NAMES}
     for sku in SKU_NAMES:
         for k in range(n_bank_per_sku):
             rot = (360.0 * k / n_bank_per_sku) + float(rng_bank.uniform(-5.0, 5.0))
             sample = simulate_laser_scan(sku, rng_bank, defect=None, rotation_deg=rot, jitter_px=1)
-            engine.encode_128(sample.mask, out=bank_geo60.data[p_idx])
+            res_b, _ = engine.eval_unified(sample.mask, bank=None, out_code=bank_geo60.data[p_idx])
+            bank_holes.append(int(res_b.hole_count))
+            bank_areas[sku].append(float(res_b.raw_area))
+            bank_rgs[sku].append(float(res_b.raw_rg_q8))
             nh, vc = encode_opencv_ccomp_hybrid(sample.mask)
             bank_ccomp[p_idx] = vc
             bank_ccomp_holes.append(nh)
@@ -213,19 +219,26 @@ def build_reference_and_thresholds(
             bank_skus.append(sku)
             p_idx += 1
 
-    slot0_hole_buckets: Dict[str, List[int]] = {s: [] for s in SKU_NAMES}
+    geo_hole_buckets: Dict[str, List[int]] = {s: [] for s in SKU_NAMES}
     ccomp_hole_buckets: Dict[str, List[int]] = {s: [] for s in SKU_NAMES}
     for i, sku in enumerate(bank_skus):
-        slot0_hole_buckets[sku].append(int(bank_geo60.data[i, 5]))
+        geo_hole_buckets[sku].append(int(bank_holes[i]))
         ccomp_hole_buckets[sku].append(int(bank_ccomp_holes[i]))
-    sku_expected_bucket = {
-        sku: int(round(statistics.median(vals))) for sku, vals in slot0_hole_buckets.items()
+    sku_expected_holes = {
+        sku: int(round(statistics.median(vals))) for sku, vals in geo_hole_buckets.items()
     }
     sku_expected_ccomp_holes = {
         sku: int(round(statistics.median(vals))) for sku, vals in ccomp_hole_buckets.items()
     }
 
-    cal_dists_geo: Dict[str, List[int]] = {s: [] for s in SKU_NAMES}
+    cal_dists_geo: Dict[str, List[float]] = {s: [] for s in SKU_NAMES}
+    cal_struct_geo: Dict[str, List[float]] = {s: [] for s in SKU_NAMES}
+    cal_sol_geo: Dict[str, List[float]] = {s: [] for s in SKU_NAMES}
+    cal_hf_geo: Dict[str, List[float]] = {s: [] for s in SKU_NAMES}
+    cal_ph_geo: Dict[str, List[float]] = {s: [] for s in SKU_NAMES}
+    cal_te_geo: Dict[str, List[float]] = {s: [] for s in SKU_NAMES}
+    cal_area_geo: Dict[str, List[float]] = {s: [] for s in SKU_NAMES}
+    cal_rg_geo: Dict[str, List[float]] = {s: [] for s in SKU_NAMES}
     cal_dists_cc: Dict[str, List[float]] = {s: [] for s in SKU_NAMES}
     cal_dists_ft: Dict[str, List[float]] = {s: [] for s in SKU_NAMES}
     cal_dists_hu: Dict[str, List[float]] = {s: [] for s in SKU_NAMES}
@@ -234,9 +247,16 @@ def build_reference_and_thresholds(
     for sku in SKU_NAMES:
         for _ in range(n_cal_per_sku):
             s = simulate_laser_scan(sku, rng_cal, defect=None, jitter_px=1)
-            engine.encode_128(s.mask, out=q_buf[0])
-            idx_g, dist_g = engine.search_top1_128(q_buf[0], bank_geo60, prune_mode=PruneMode.CONSERVATIVE)
-            cal_dists_geo[bank_skus[idx_g]].append(int(dist_g))
+            res_c, _ = engine.eval_unified(s.mask, bank=bank_geo60, out_code=q_buf[0])
+            psku = bank_skus[int(res_c.top1_proto_id)]
+            cal_dists_geo[psku].append(float(res_c.dist_l1))
+            cal_struct_geo[psku].append(float(res_c.structural_dist))
+            cal_sol_geo[psku].append(float(res_c.hull_solidity_q8))
+            cal_hf_geo[psku].append(float(res_c.hf_spike_energy_q8))
+            cal_ph_geo[psku].append(float(res_c.perim_hull_ratio_q8))
+            cal_te_geo[psku].append(float(res_c.turning_excess_q8))
+            cal_area_geo[psku].append(float(res_c.raw_area))
+            cal_rg_geo[psku].append(float(res_c.raw_rg_q8))
 
             _nh, vc = encode_opencv_ccomp_hybrid(s.mask)
             dc = np.linalg.norm(bank_ccomp - vc[None, :], axis=1)
@@ -257,6 +277,59 @@ def build_reference_and_thresholds(
         arr = np.asarray(vals, dtype=np.float64)
         return float(max(np.percentile(arr, 95) * margin_p95, float(arr.max()) * margin_max))
 
+    thresh_geo = {s: _cal_thresh(cal_dists_geo[s]) for s in SKU_NAMES}
+    thresh_struct = {s: _cal_thresh(cal_struct_geo[s], margin_p95=1.20, margin_max=1.06) for s in SKU_NAMES}
+    sol_med = {s: float(statistics.median(cal_sol_geo[s])) for s in SKU_NAMES}
+    thresh_sol_dev = {
+        s: max(8.0, _cal_thresh([abs(v - sol_med[s]) for v in cal_sol_geo[s]], margin_p95=1.28, margin_max=1.12))
+        for s in SKU_NAMES
+    }
+    thresh_hf = {
+        s: max(12.0, _cal_thresh(cal_hf_geo[s], margin_p95=1.35, margin_max=1.18))
+        for s in SKU_NAMES
+    }
+    ph_med = {s: float(statistics.median(cal_ph_geo[s])) for s in SKU_NAMES}
+    thresh_ph_dev = {
+        s: max(14.0, _cal_thresh([abs(v - ph_med[s]) for v in cal_ph_geo[s]], margin_p95=1.30, margin_max=1.18))
+        for s in SKU_NAMES
+    }
+    thresh_te = {
+        s: max(256.0, _cal_thresh(cal_te_geo[s], margin_p95=1.22, margin_max=1.10))
+        for s in SKU_NAMES
+    }
+
+    # Nominal +-8% stand-off scale + 1-2 px morphology jitter bounds on raw_area and raw_rg_q8
+    area_bounds: Dict[str, Tuple[float, float]] = {}
+    rg_bounds: Dict[str, Tuple[float, float]] = {}
+    thresh_comp: Dict[str, float] = {}
+    for s in SKU_NAMES:
+        base_area = float(statistics.median(bank_areas[s]))
+        base_rg = float(statistics.median(bank_rgs[s]))
+        min_a = min(min(cal_area_geo[s]) * 0.90, base_area * (0.92 ** 2) * 0.88)
+        max_a = max(max(cal_area_geo[s]) * 1.10, base_area * (1.08 ** 2) * 1.12)
+        min_r = min(min(cal_rg_geo[s]) * 0.94, base_rg * 0.92 * 0.92)
+        max_r = max(max(cal_rg_geo[s]) * 1.06, base_rg * 1.08 * 1.08)
+        area_bounds[s] = (min_a, max_a)
+        rg_bounds[s] = (min_r, max_r)
+
+        comp_vals = [
+            (d / thresh_geo[s])
+            + 0.50 * (sd / thresh_struct[s])
+            + 0.45 * (abs(sol - sol_med[s]) / thresh_sol_dev[s])
+            + 0.60 * (hf / thresh_hf[s])
+            + 0.30 * (abs(ph - ph_med[s]) / thresh_ph_dev[s])
+            + 0.35 * (te / thresh_te[s])
+            for d, sd, sol, hf, ph, te in zip(
+                cal_dists_geo[s],
+                cal_struct_geo[s],
+                cal_sol_geo[s],
+                cal_hf_geo[s],
+                cal_ph_geo[s],
+                cal_te_geo[s],
+            )
+        ]
+        thresh_comp[s] = _cal_thresh(comp_vals, margin_p95=1.22, margin_max=1.08)
+
     return {
         "n_protos": n_protos,
         "n_cal_scans": len(SKU_NAMES) * n_cal_per_sku,
@@ -265,12 +338,87 @@ def build_reference_and_thresholds(
         "bank_fourier": bank_fourier,
         "bank_hu": bank_hu,
         "bank_skus": bank_skus,
-        "sku_expected_bucket": sku_expected_bucket,
+        "sku_expected_holes": sku_expected_holes,
         "sku_expected_ccomp_holes": sku_expected_ccomp_holes,
-        "thresh_geo": {s: _cal_thresh(cal_dists_geo[s]) for s in SKU_NAMES},
+        "thresh_geo": thresh_geo,
+        "thresh_struct": thresh_struct,
+        "sol_med": sol_med,
+        "thresh_sol_dev": thresh_sol_dev,
+        "thresh_hf": thresh_hf,
+        "ph_med": ph_med,
+        "thresh_ph_dev": thresh_ph_dev,
+        "thresh_te": thresh_te,
+        "area_bounds": area_bounds,
+        "rg_bounds": rg_bounds,
+        "thresh_comp": thresh_comp,
         "thresh_cc": {s: _cal_thresh(cal_dists_cc[s]) for s in SKU_NAMES},
         "thresh_ft": {s: _cal_thresh(cal_dists_ft[s]) for s in SKU_NAMES},
         "thresh_hu": {s: _cal_thresh(cal_dists_hu[s]) for s in SKU_NAMES},
+    }
+
+
+def evaluate_geo60_composite_gate(
+    res: Geo60EvalResult,
+    pred_sku: str,
+    ref: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Evaluate strictly nominal-only composite inspection gate from single-pass Geo60EvalResult."""
+    expected_holes = int(ref["sku_expected_holes"][pred_sku])
+    hole_mismatch = int(res.hole_count) != expected_holes
+
+    d_ratio = float(res.dist_l1) / float(ref["thresh_geo"][pred_sku])
+    sd_ratio = float(res.structural_dist) / float(ref["thresh_struct"][pred_sku])
+    sol_ratio = abs(float(res.hull_solidity_q8) - float(ref["sol_med"][pred_sku])) / float(ref["thresh_sol_dev"][pred_sku])
+    hf_ratio = float(res.hf_spike_energy_q8) / float(ref["thresh_hf"][pred_sku])
+    ph_ratio = abs(float(res.perim_hull_ratio_q8) - float(ref["ph_med"][pred_sku])) / float(ref["thresh_ph_dev"][pred_sku])
+    te_ratio = float(res.turning_excess_q8) / float(ref["thresh_te"][pred_sku])
+    comp_score = (
+        d_ratio
+        + 0.50 * sd_ratio
+        + 0.45 * sol_ratio
+        + 0.60 * hf_ratio
+        + 0.30 * ph_ratio
+        + 0.35 * te_ratio
+    )
+    comp_ratio = comp_score / float(ref["thresh_comp"][pred_sku])
+
+    a_lo, a_hi = ref["area_bounds"][pred_sku]
+    r_lo, r_hi = ref["rg_bounds"][pred_sku]
+    scale_out = (
+        float(res.raw_area) < a_lo
+        or float(res.raw_area) > a_hi
+        or float(res.raw_rg_q8) < r_lo
+        or float(res.raw_rg_q8) > r_hi
+    )
+
+    is_def = bool(
+        hole_mismatch
+        or d_ratio > 1.0
+        or sd_ratio > 1.0
+        or sol_ratio > 1.0
+        or hf_ratio > 1.08
+        or ph_ratio > 1.12
+        or te_ratio > 1.08
+        or comp_ratio > 1.0
+        or scale_out
+    )
+    firm_defect = bool(
+        hole_mismatch
+        or max(d_ratio, sd_ratio, sol_ratio, hf_ratio, ph_ratio, te_ratio, comp_ratio) >= 1.22
+        or scale_out
+    )
+    return {
+        "is_def": is_def,
+        "hole_mismatch": hole_mismatch,
+        "firm_defect": firm_defect,
+        "d_ratio": d_ratio,
+        "sd_ratio": sd_ratio,
+        "sol_ratio": sol_ratio,
+        "hf_ratio": hf_ratio,
+        "ph_ratio": ph_ratio,
+        "te_ratio": te_ratio,
+        "comp_ratio": comp_ratio,
+        "scale_out": scale_out,
     }
 
 
@@ -288,7 +436,7 @@ def run_laser_conveyor_benchmark(
     bank_fourier: np.ndarray = ref["bank_fourier"]
     bank_hu: np.ndarray = ref["bank_hu"]
     bank_skus: List[str] = ref["bank_skus"]
-    sku_expected_bucket: Dict[str, int] = ref["sku_expected_bucket"]
+    sku_expected_holes: Dict[str, int] = ref["sku_expected_holes"]
     sku_expected_ccomp_holes: Dict[str, int] = ref["sku_expected_ccomp_holes"]
     thresh_geo: Dict[str, float] = ref["thresh_geo"]
     thresh_cc: Dict[str, float] = ref["thresh_cc"]
@@ -334,8 +482,7 @@ def run_laser_conveyor_benchmark(
 
     _rq, q_buf = alloc_aligned_bank(1)
     for s in test_samples[:10]:
-        engine.encode_128(strip_border_intruders(s.mask), out=q_buf[0])
-        engine.search_top1_128(q_buf[0], bank_geo60, prune_mode=PruneMode.CONSERVATIVE)
+        engine.eval_unified(strip_border_intruders(s.mask), bank=bank_geo60, out_code=q_buf[0])
         encode_opencv_ccomp_hybrid(s.mask)
         encode_fourier_contour_128b(s.mask)
         encode_hu_moments(s.mask)
@@ -343,20 +490,20 @@ def run_laser_conveyor_benchmark(
     for sample in test_samples:
         is_def = sample.defect is not None
 
-        # 1. geo60 128 B (border intruder guard + libgeo60.so AVX2 + Slot-0 Byte 5)
+        # 1. geo60 128 B Unified (border intruder guard + geo60_eval_unified AVX2 + .g60b)
         t0 = time.perf_counter()
         cleaned_mask = strip_border_intruders(sample.mask)
-        engine.encode_128(cleaned_mask, out=q_buf[0])
+        res_g, _ = engine.eval_unified(cleaned_mask, bank=bank_geo60, out_code=q_buf[0])
         t1 = time.perf_counter()
-        idx_g, dist_g = engine.search_top1_128(q_buf[0], bank_geo60, prune_mode=PruneMode.CONSERVATIVE)
-        t2 = time.perf_counter()
-        pred_sku_g = bank_skus[idx_g]
-        hole_mismatch = int(q_buf[0, 5]) != sku_expected_bucket[pred_sku_g]
-        pred_def_g = hole_mismatch or (float(dist_g) > thresh_geo[pred_sku_g])
+        pred_sku_g = bank_skus[int(res_g.top1_proto_id)]
+        gate_g = evaluate_geo60_composite_gate(res_g, pred_sku_g, ref)
+        hole_mismatch = bool(gate_g["hole_mismatch"])
+        pred_def_g = bool(gate_g["is_def"])
 
         sg = stats_m["geo60_128B"]
+        # Single-pass unified call combines encoding + matching + structural gate
         sg["enc_us"].append((t1 - t0) * 1e6)
-        sg["match_us"].append((t2 - t1) * 1e6)
+        sg["match_us"].append(0.0)
         if not is_def:
             sg["ok_total"] += 1
             if pred_sku_g == sample.sku:
@@ -498,8 +645,11 @@ def run_laser_conveyor_benchmark(
         "n_test_ok": len(SKU_NAMES) * n_test_ok_per_sku,
         "n_test_ok_with_adjacent_intrusion": n_adjacent_intrusion_ok,
         "n_test_defective": len(SKU_NAMES) * len(DEFECT_TYPES) * n_test_def_per_sku_type,
-        "slot0_expected_hole_buckets": sku_expected_bucket,
+        "slot0_expected_hole_buckets": sku_expected_holes,
         "geo60_sku_thresholds_l1": {k: round(v, 1) for k, v in thresh_geo.items()},
+        "geo60_sku_thresholds_struct": {k: round(v, 1) for k, v in ref["thresh_struct"].items()},
+        "geo60_sku_solidity_median_q8": {k: round(v, 1) for k, v in ref["sol_med"].items()},
+        "geo60_sku_thresholds_comp": {k: round(v, 3) for k, v in ref["thresh_comp"].items()},
         "methods": summary,
         "_artifacts": ref,
     }
@@ -516,8 +666,6 @@ def run_temporal_conveyor_benchmark(
 ) -> Dict[str, Any]:
     bank_geo60: AlignedBank = ref["bank_geo60"]
     bank_skus: List[str] = ref["bank_skus"]
-    sku_expected_bucket: Dict[str, int] = ref["sku_expected_bucket"]
-    thresh_geo: Dict[str, float] = ref["thresh_geo"]
 
     rng = np.random.default_rng(seed)
     _rq, q_buf = alloc_aligned_bank(1)
@@ -548,6 +696,7 @@ def run_temporal_conveyor_benchmark(
             max_missed=3,
             lock_votes=3,
             recheck_interval=12,
+            ok_recheck_interval=3,
             min_confidence=0.20,
         )
         base_rot = float(rng.uniform(0.0, 360.0))
@@ -578,11 +727,10 @@ def run_temporal_conveyor_benchmark(
                 asymmetric_occlusion=has_occl,
             )
 
-            engine.encode_128(strip_border_intruders(scan.mask), out=q_buf[0])
-            idx_g, dist_g = engine.search_top1_128(q_buf[0], bank_geo60, prune_mode=PruneMode.CONSERVATIVE)
-            pred_sku = bank_skus[idx_g]
-            hole_mismatch = int(q_buf[0, 5]) != sku_expected_bucket[pred_sku]
-            frame_is_def = hole_mismatch or (float(dist_g) > thresh_geo[pred_sku])
+            res_g, _ = engine.eval_unified(strip_border_intruders(scan.mask), bank=bank_geo60, out_code=q_buf[0])
+            pred_sku = bank_skus[int(res_g.top1_proto_id)]
+            gate_g = evaluate_geo60_composite_gate(res_g, pred_sku, ref)
+            frame_is_def = bool(gate_g["is_def"])
             raw_label = "REJECT" if frame_is_def else f"OK:{pred_sku}"
 
             if needs_encode:
@@ -590,8 +738,11 @@ def run_temporal_conveyor_benchmark(
                 obs = {
                     "bbox": bbox,
                     "label": raw_label,
-                    "dist_l1": int(dist_g),
+                    "dist_l1": int(res_g.dist_l1),
                     "confidence": 0.90 if not has_occl else 0.70,
+                    "raw_area": int(res_g.raw_area),
+                    "hole_mismatch": bool(gate_g["hole_mismatch"]),
+                    "firm_defect": bool(gate_g["firm_defect"]),
                 }
             else:
                 skipped_scans += 1

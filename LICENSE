@@ -1,8 +1,8 @@
-DUAL LICENSE NOTICE — GEO60 INLINE INSPECTION v0.1.0
+DUAL LICENSE NOTICE — GEO60 INLINE INSPECTION v0.2.0
 Copyright (c) 2026 Tomás Perez Gorojovsky
 
-This repository is distributed under a dual license separating the open Python
-code from the precompiled native binary:
+This repository is distributed under an Open-Core dual license separating the
+open Python framework/benchmarks from the precompiled evaluation native binary:
 
 ===============================================================================
 PART A — PYTHON SOURCE CODE, BENCHMARKS, TESTS & DOCUMENTATION (MIT LICENSE)
@@ -43,11 +43,16 @@ Applies exclusively to `bin/linux-x86_64/libgeo60.so`.
 
 Copyright (c) 2026 Tomás Perez Gorojovsky — All Rights Reserved.
 
-1. Evaluation Grant: You are granted a non-exclusive, royalty-free right to
-   download, execute, integrate through its public C ABI, and perform
-   blackbox performance, latency, and accuracy audits on the precompiled
-   binary for non-commercial technical evaluation and benchmark reproduction.
-2. Restrictions: You may NOT reverse engineer, decompile, disassemble, extract
-   internal algorithms or lookup tables from, modify, or redistribute the
-   precompiled binary as a standalone commercial product.
+1. Evaluation Grant (6 Demo SKUs): You are granted a non-exclusive, royalty-free
+   right to download, execute, integrate through its public C ABI, and perform
+   blackbox performance, latency, and accuracy audits on `bin/linux-x86_64/libgeo60.so`
+   for non-commercial technical evaluation and benchmark reproduction limited to
+   the bundled 6 synthetic demonstration SKUs.
+2. Restrictions & Custom Cartridges: You may NOT reverse engineer, decompile,
+   disassemble, extract internal algorithms or lookup tables from, modify, or
+   commercially redistribute or deploy the precompiled binary without prior
+   written commercial authorization. Compilation of custom proprietary domain
+   cartridges from customer CAD files or master silhouettes, as well as OEM
+   production deployment licenses, are available upon request from the
+   Copyright Holder.
 3. No Warranty: The binary is provided "AS IS" without warranty of any kind.

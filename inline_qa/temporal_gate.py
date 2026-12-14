@@ -16,6 +16,7 @@ gating logic used in Optic Nerve v0.9.0, with zero external dependencies:
 from __future__ import annotations
 
 import math
+import statistics
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Deque, Dict, List, Optional, Tuple
@@ -81,7 +82,7 @@ class TrackState:
     locked_label: Optional[str] = None
     last_raw_label: Optional[str] = None
     last_stable_label: Optional[str] = None
-    last_encoded_frame: int = -10**9
+    last_encoded_frame: int = -(10**9)
     last_dist_l1: int = -1
     last_confidence: float = 0.0
     track_entropy: float = 0.0
@@ -89,6 +90,8 @@ class TrackState:
     held_label: Optional[str] = None
     raw_switches: int = 0
     stable_switches: int = 0
+    area_window: Deque[int] = field(default_factory=deque)
+    reject_votes_post_lock: int = 0
 
     def compute_stable_label(self) -> str:
         if self.locked_label is not None:
@@ -101,6 +104,18 @@ class TrackState:
             d1 = max(25.0, float(h.get("dist_l1", 100)))
             weights[lbl] = weights.get(lbl, 0.0) + (250.0 / d1)
         return max(weights.items(), key=lambda kv: kv[1])[0] if weights else UNKNOWN_LABEL
+
+    def _is_occluded_observation(self, obs: Dict[str, Any], conf: float) -> bool:
+        if bool(obs.get("occluded", False)):
+            return True
+        if conf < 0.80:
+            return True
+        raw_area = int(obs.get("raw_area", 0) or 0)
+        if raw_area > 0 and len(self.area_window) >= 2:
+            med_area = statistics.median(self.area_window)
+            if med_area > 0 and raw_area < (0.88 * med_area):
+                return True
+        return False
 
     def add_observation(
         self,
@@ -128,30 +143,63 @@ class TrackState:
         if below_gate:
             raw_lbl = UNKNOWN_LABEL
 
+        occluded_obs = self._is_occluded_observation(obs, conf)
+        raw_area = int(obs.get("raw_area", 0) or 0)
+        if raw_area > 0 and not occluded_obs:
+            self.area_window.append(raw_area)
+            while len(self.area_window) > self.window_size:
+                self.area_window.popleft()
+
+        hole_mismatch = bool(obs.get("hole_mismatch", False))
+        firm_defect = bool(obs.get("firm_defect", False))
+        unoccluded_firm_reject = (
+            raw_lbl == "REJECT"
+            and not occluded_obs
+            and (hole_mismatch or firm_defect)
+        )
+
         self.raw_label_window.append(raw_lbl)
         while len(self.raw_label_window) > self.window_size:
             self.raw_label_window.popleft()
         self.track_entropy = compute_label_shannon_entropy(self.raw_label_window)
 
-        if not self.entropy_hold:
+        if unoccluded_firm_reject:
+            # Clear unoccluded defect overrides any prior OK lock or entropy hold
+            self.entropy_hold = False
+            self.held_label = None
+            if self.locked_label is not None and self.locked_label != "REJECT":
+                self.locked_label = "REJECT"
+                self.reject_votes_post_lock += 1
+        elif not self.entropy_hold:
             if len(self.raw_label_window) >= 3 and self.track_entropy > ENTROPY_SPIKE_ENTER:
                 self.entropy_hold = True
-                self.held_label = self.locked_label or self.last_stable_label or self.compute_stable_label()
+                self.held_label = self.locked_label or self.compute_stable_label() or self.last_stable_label
         else:
             if self.track_entropy < ENTROPY_SPIKE_EXIT:
                 self.entropy_hold = False
                 self.held_label = None
 
         if not below_gate:
-            self.history.append({"label": raw_lbl, "dist_l1": d1, "confidence": conf})
-            while len(self.history) > self.window_size:
-                self.history.popleft()
-            if self.locked_label is None and not self.entropy_hold:
-                self.vote_counts[raw_lbl] = self.vote_counts.get(raw_lbl, 0) + 1
-                if lock_votes > 0 and self.vote_counts[raw_lbl] >= lock_votes:
-                    self.locked_label = raw_lbl
+            # Do not let occluded outlier frames pollute weighted history or lock counts
+            if not occluded_obs:
+                self.history.append({"label": raw_lbl, "dist_l1": d1, "confidence": conf})
+                while len(self.history) > self.window_size:
+                    self.history.popleft()
+                if self.locked_label is None:
+                    self.vote_counts[raw_lbl] = self.vote_counts.get(raw_lbl, 0) + 1
+                    other_votes = sum(v for k, v in self.vote_counts.items() if k != raw_lbl)
+                    if lock_votes > 0 and self.vote_counts[raw_lbl] >= lock_votes and self.vote_counts[raw_lbl] > other_votes:
+                        self.locked_label = raw_lbl
+                        self.entropy_hold = False
+                        self.held_label = None
+                elif self.locked_label != "REJECT" and raw_lbl == "REJECT":
+                    self.reject_votes_post_lock += 1
+                    if self.reject_votes_post_lock >= 2:
+                        self.locked_label = "REJECT"
 
-        if self.entropy_hold and self.held_label is not None:
+        if unoccluded_firm_reject:
+            stable_lbl = "REJECT"
+        elif self.entropy_hold and self.held_label is not None:
             stable_lbl = self.held_label
         elif self.locked_label is not None:
             stable_lbl = self.locked_label
@@ -180,6 +228,7 @@ class TemporalGateTracker:
         min_iou: float = 0.05,
         lock_votes: int = 3,
         recheck_interval: int = 12,
+        ok_recheck_interval: Optional[int] = None,
         min_confidence: float = 0.20,
     ) -> None:
         self.window_size = int(window_size)
@@ -188,6 +237,11 @@ class TemporalGateTracker:
         self.min_iou = float(min_iou)
         self.lock_votes = max(0, int(lock_votes))
         self.recheck_interval = max(1, int(recheck_interval))
+        self.ok_recheck_interval = (
+            max(1, int(ok_recheck_interval))
+            if ok_recheck_interval is not None
+            else max(1, min(self.recheck_interval, 3))
+        )
         self.min_confidence = float(min_confidence)
         self._next_id = 1
         self.active_tracks: Dict[int, TrackState] = {}
@@ -213,12 +267,10 @@ class TemporalGateTracker:
                     best_score = score
                     best_tr = tr
 
-        if (
-            best_tr is not None
-            and best_tr.locked_label is not None
-            and (frame_idx - best_tr.last_encoded_frame) < self.recheck_interval
-        ):
-            return False, best_tr
+        if best_tr is not None and best_tr.locked_label is not None:
+            cadence = self.recheck_interval if best_tr.locked_label == "REJECT" else self.ok_recheck_interval
+            if (frame_idx - best_tr.last_encoded_frame) < cadence:
+                return False, best_tr
         return True, best_tr
 
     def update(self, frame_idx: int, detections: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

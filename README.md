@@ -2,10 +2,10 @@
 
 [![Zero GPU](https://img.shields.io/badge/Compute-1%20CPU%20Core%20(AVX2)-00E5FF?style=flat-square)](#measured-1-core-cpu-benchmarks)
 [![Descriptor](https://img.shields.io/badge/Descriptor-128%20Bytes%20(L1d)-00E676?style=flat-square)](#architecture-laser-curtain--cpu-no-gpu)
-[![Defect F1](https://img.shields.io/badge/Defect%20F1-96.04%25%20%7C%200.83%25%20FRR-FFB300?style=flat-square)](#a-2d-laser-line-profiler-conveyor-inspection)
+[![Defect F1](https://img.shields.io/badge/Defect%20F1-97.12%25%20%7C%201.67%25%20FRR-FFB300?style=flat-square)](#a-2d-laser-line-profiler-conveyor-inspection)
 [![License](https://img.shields.io/badge/License-MIT%20%2B%20Eval%20Binary-A584F5?style=flat-square)](#license)
 
-**Deterministic 2D laser-profiler part inspection (`libgeo60.so`, 128 B AVX2) and 1D 60-bin rotary actuator diagnostics (`base60_1d_32B`, 32 B integer Q15) on a single x86 CPU core — no GPU, no deep-learning retraining, and `9.0 KiB` reference RAM.**
+**Deterministic 2D laser-profiler part inspection (`libgeo60.so`, 128 B AVX2 + `64 B` single-pass `Geo60EvalResult` with native HF contour metrics) and 1D 60-bin rotary actuator diagnostics (`base60_1d_32B`, 32 B integer Q15) on a single x86 CPU core — `478.1 µs/part` (`2,092 parts/s`), no GPU, and `9.0 KiB` reference RAM.**
 
 <p align="center">
   <img src="docs/media/laser_conveyor_preview.gif" alt="Geo60 Inline Laser Conveyor Inspection Preview" width="900"/>
@@ -25,7 +25,8 @@ Pairing a **2D laser line profiler / optical curtain** with **`libgeo60.so` (`12
 - **128-byte 2D descriptor (64-byte aligned):** a `72`-prototype, `6`-SKU reference bank takes **`9.0 KiB`**, resident in L1d cache.
 - **Direct topological hole gate (`Slot-0 Byte 5`):** catches clogged or unpunched internal bores (`100.0%` recall) alongside contour burrs, micro-burrs near the `1–2 px` scanline jitter floor, chips, and bends.
 - **Nominal-only calibration:** per-SKU thresholds are fitted solely on nominal OK parts with zero defect data leakage.
-- **Fair classical vision comparison (`opencv_ccomp_hybrid`):** evaluated head-to-head against a two-level `cv2.RETR_CCOMP` contour-hierarchy + hole-area + Fourier hybrid that also inspects internal cavities (`+8.31` pts F1 and `5.5×` lower FRR for `geo60` under edge burrs, micro-burrs, and `25%` curtain-border neighbor intrusions).
+- **Fair classical vision comparison (`opencv_ccomp_hybrid`):** evaluated head-to-head against a two-level `cv2.RETR_CCOMP` contour-hierarchy + hole-area + Fourier hybrid that also inspects internal cavities (`+9.39` pts F1 and `2.7×` lower FRR for `geo60` under edge burrs, micro-burrs, and `25%` curtain-border neighbor intrusions).
+- **Native HF contour metrics in `Geo60EvalResult` (`64 B`, `v0.2.0`):** extracts `hf_spike_energy_q8`, `perim_hull_ratio_q8`, and `turning_excess_q8` directly on the ROI outer contour before downsampling, pushing `subtle_micro_burr` recall to `83.3%` and `edge_burr` to `95.0%` at `478.1 µs` median total latency.
 
 ---
 
@@ -85,10 +86,10 @@ All figures below are reproducible directly via `python3 run_benchmark.py` (stor
 
 | Method (1 CPU Core) | Vector | Bank RAM | Median Latency | Throughput | SKU Acc (OK) | **Defect F1** | **FRR** | `obstructed_hole` | `edge_burr` | `subtle_micro_burr` | `chipped_corner` | `bent_deformed` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`geo60` 128 B (`libgeo60.so`)** | **128 B** | **9.0 KiB** | `1,152.3 µs` | **868 /s** | **100.00%** | **96.04%** | **0.83%** | **100.0%** *(60/60)* | **91.7%** | **73.3%** | **100.0%** | **100.0%** |
-| **`opencv_ccomp_hybrid` (`RETR_CCOMP` + FFT)** | 144 B | 10.1 KiB | `882.3 µs` | 1,133 /s | 100.00% | 87.73% | 4.58% | **100.0%** *(60/60)* | 66.7% | 53.3% | 85.0% | 100.0% |
-| **Fourier Contour (`float32` FFT)** | 128 B | 9.0 KiB | `630.2 µs` | 1,587 /s | 100.00% | 77.95% | 4.17% | 25.0% | 68.3% | 51.7% | 85.0% | 100.0% |
-| **Hu Moments (`float32` OpenCV)** | 28 B | 2.0 KiB | `581.3 µs` | 1,720 /s | 74.17% | 32.97% | 1.67% | 28.3% | 23.3% | 10.0% | 23.3% | 15.0% |
+| **`geo60` 128 B (`libgeo60.so`)** | **128 B** | **9.0 KiB** | **`478.1 µs`** | **`2,092 /s`** | **100.00%** | **97.12%** | **1.67%** | **100.0%** *(60/60)* | **95.0%** | **83.3%** | **100.0%** | **100.0%** |
+| **`opencv_ccomp_hybrid` (`RETR_CCOMP` + FFT)** | 144 B | 10.1 KiB | `180.8 µs` | `5,532 /s` | 100.00% | 87.73% | 4.58% | **100.0%** *(60/60)* | 66.7% | 53.3% | 85.0% | 100.0% |
+| **Fourier Contour (`float32` FFT)** | 128 B | 9.0 KiB | `126.1 µs` | `7,930 /s` | 100.00% | 77.95% | 4.17% | 25.0% | 68.3% | 51.7% | 85.0% | 100.0% |
+| **Hu Moments (`float32` OpenCV)** | 28 B | 2.0 KiB | `118.3 µs` | `8,453 /s` | 74.17% | 32.97% | 1.67% | 28.3% | 23.3% | 10.0% | 23.3% | 15.0% |
 
 ### [B] Multi-Scan Temporal Gate Under Asymmetric Occlusion
 
@@ -96,8 +97,8 @@ All figures below are reproducible directly via `python3 run_benchmark.py` (stor
 
 | Decision Policy at Pneumatic Ejector | Precision | Recall | **Final F1** | **FRR** | Label Switches | `libgeo60.so` Calls Saved |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Raw Single-Frame @ Ejector** | 63.83% | 100.00% | 77.92% | 56.67% | 65 | 0.0% |
-| **`TemporalGateTracker` (`lock_votes=3`)** | **100.00%** | 90.00% | **94.74%** | **0.00%** | **1** | **51.43%** *(216/420 skipped)* |
+| **Raw Single-Frame @ Ejector** | 66.67% | 100.00% | 80.00% | 50.00% | 60 | 0.0% |
+| **`TemporalGateTracker` (`lock_votes=3`)** | **100.00%** | **100.00%** | **100.00%** | **0.00%** | **7** | **47.14%** *(198/420 skipped)* |
 
 ### [C] 1D Rotary Actuator Telemetry (`60` Bins / Revolution)
 
@@ -109,8 +110,8 @@ All figures below are reproducible directly via `python3 run_benchmark.py` (stor
 
 | Method (60 bins/rev, arbitrary phase) | Signature | Format / Metric | 4-Regime Acc | **Anomaly F1** | **False Alarm (FAR)** | Median Latency | 1-Core Rate |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`base60_1d_32B` (Integer Q15 Base-60)** | **32 B** | `uint8` / integer L1 | **100.00%** | **100.00%** | **0.00%** | `253.1 µs/rev` | **3,952 rev/s** |
-| **`fft_1d_32B` (`rfft` float32)** | 32 B | `float32` / L2 | **100.00%** | **100.00%** | **0.00%** | `168.3 µs/rev` | **5,941 rev/s** |
+| **`base60_1d_32B` (Integer Q15 Base-60)** | **32 B** | `uint8` / integer L1 | **100.00%** | **100.00%** | **0.00%** | `68.1 µs/rev` | **14,694 rev/s** |
+| **`fft_1d_32B` (`rfft` float32)** | 32 B | `float32` / L2 | **100.00%** | **100.00%** | **0.00%** | `44.6 µs/rev` | **22,419 rev/s** |
 
 *Note: Within the same 32-byte budget, `float32` FFT fits only 8 scalars (requiring pooling harmonics `k=7..15` into one band energy value), whereas `uint8` `base60_1d_32B` packs all 15 individual Base-60 harmonics (`k=1..15`) plus 15 slew-rate harmonics (`k=1..15`) and crest/RMS ratios using deterministic integer Q15 arithmetic.*
 
@@ -140,6 +141,8 @@ geo60-inline-inspection/
 
 ## License
 
-Python code, benchmarks, tests, documentation and media are MIT. `bin/linux-x86_64/libgeo60.so` is distributed as a closed binary for evaluation, as in `geo60` and `optic-nerve`. See [`LICENSE`](LICENSE).
+Open-Core dual license — see [`LICENSE`](LICENSE):
+- **Python harness, simulators, benchmarks, tests & docs:** MIT License (`Copyright (c) 2026 Tomás Perez Gorojovsky`).
+- **Evaluation binary (`bin/linux-x86_64/libgeo60.so`):** Proprietary Evaluation License restricted to non-commercial technical benchmarking over the 6 synthetic demonstration SKUs. Custom domain cartridge compilation from customer CAD drawings or master silhouettes, as well as OEM commercial licenses, are available upon request.
 
 Details on the architecture, methodology and limitations: [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md).

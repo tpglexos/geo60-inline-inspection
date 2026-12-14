@@ -1,6 +1,6 @@
 {
   "hardware": {
-    "platform": "Linux-6.8.0-151-generic-x86_64-with-glibc2.39",
+    "platform": "Linux-6.8.0-155-generic-x86_64-with-glibc2.39",
     "machine": "x86_64",
     "python": "3.12.3",
     "cv2_threads": 1,
@@ -38,30 +38,54 @@
       "cam_gear": 1
     },
     "geo60_sku_thresholds_l1": {
-      "bracket_2hole": 123.4,
-      "notched_washer": 98.6,
-      "connector_fork": 130.7,
-      "extruded_t_profile": 134.3,
-      "hinge_plate": 117.3,
-      "cam_gear": 121.3
+      "bracket_2hole": 116.8,
+      "notched_washer": 89.2,
+      "connector_fork": 124.6,
+      "extruded_t_profile": 123.4,
+      "hinge_plate": 105.7,
+      "cam_gear": 104.3
+    },
+    "geo60_sku_thresholds_struct": {
+      "bracket_2hole": 161.5,
+      "notched_washer": 105.6,
+      "connector_fork": 155.8,
+      "extruded_t_profile": 132.0,
+      "hinge_plate": 117.6,
+      "cam_gear": 108.5
+    },
+    "geo60_sku_solidity_median_q8": {
+      "bracket_2hole": 176.0,
+      "notched_washer": 205.0,
+      "connector_fork": 172.0,
+      "extruded_t_profile": 175.0,
+      "hinge_plate": 221.0,
+      "cam_gear": 182.0
+    },
+    "geo60_sku_thresholds_comp": {
+      "bracket_2hole": 2.534,
+      "notched_washer": 2.373,
+      "connector_fork": 2.544,
+      "extruded_t_profile": 2.371,
+      "hinge_plate": 2.347,
+      "cam_gear": 2.2
     },
     "methods": {
       "geo60_128B": {
         "descriptor_bytes": 128,
         "bank_ram_bytes": 9216,
-        "encode_median_us": 1084.25,
-        "match_median_us": 64.37,
-        "total_median_us": 1152.33,
-        "parts_per_sec_1core": 867.8,
+        "encode_median_us": 478.06,
+        "match_median_us": 0.0,
+        "total_median_us": 478.06,
+        "parts_per_sec_1core": 2091.8,
         "sku_accuracy_ok_pct": 100.0,
-        "precision_pct": 99.29,
-        "recall_pct": 93.0,
-        "f1_pct": 96.04,
-        "frr_pct": 0.83,
+        "precision_pct": 98.63,
+        "recall_pct": 95.67,
+        "f1_pct": 97.12,
+        "frr_pct": 1.67,
         "per_defect_recall_pct": {
           "obstructed_hole": 100.0,
-          "edge_burr": 91.67,
-          "subtle_micro_burr": 73.33,
+          "edge_burr": 95.0,
+          "subtle_micro_burr": 83.33,
           "chipped_corner": 100.0,
           "bent_deformed": 100.0
         },
@@ -71,10 +95,10 @@
       "opencv_ccomp_hybrid": {
         "descriptor_bytes": 144,
         "bank_ram_bytes": 10368,
-        "encode_median_us": 804.25,
-        "match_median_us": 75.38,
-        "total_median_us": 882.29,
-        "parts_per_sec_1core": 1133.4,
+        "encode_median_us": 164.75,
+        "match_median_us": 15.81,
+        "total_median_us": 180.76,
+        "parts_per_sec_1core": 5532.3,
         "sku_accuracy_ok_pct": 100.0,
         "precision_pct": 95.67,
         "recall_pct": 81.0,
@@ -93,10 +117,10 @@
       "fourier_contour_128B": {
         "descriptor_bytes": 128,
         "bank_ram_bytes": 9216,
-        "encode_median_us": 558.98,
-        "match_median_us": 67.54,
-        "total_median_us": 630.19,
-        "parts_per_sec_1core": 1586.8,
+        "encode_median_us": 112.19,
+        "match_median_us": 13.75,
+        "total_median_us": 126.1,
+        "parts_per_sec_1core": 7930.2,
         "sku_accuracy_ok_pct": 100.0,
         "precision_pct": 95.19,
         "recall_pct": 66.0,
@@ -113,10 +137,10 @@
       "hu_moments_28B": {
         "descriptor_bytes": 28,
         "bank_ram_bytes": 2016,
-        "encode_median_us": 514.66,
-        "match_median_us": 67.78,
-        "total_median_us": 581.28,
-        "parts_per_sec_1core": 1720.4,
+        "encode_median_us": 105.23,
+        "match_median_us": 12.98,
+        "total_median_us": 118.3,
+        "parts_per_sec_1core": 8453.4,
         "sku_accuracy_ok_pct": 74.17,
         "precision_pct": 93.75,
         "recall_pct": 20.0,
@@ -138,22 +162,22 @@
     "transient_occlusion_width_pct": 18.0,
     "occlusion_mode": "asymmetric_wedge",
     "raw_single_frame_at_ejector": {
-      "precision_pct": 63.83,
+      "precision_pct": 66.67,
       "recall_pct": 100.0,
-      "f1_pct": 77.92,
-      "frr_pct": 56.67,
-      "label_switches_total": 65
+      "f1_pct": 80.0,
+      "frr_pct": 50.0,
+      "label_switches_total": 60
     },
     "temporal_gate_locked": {
       "precision_pct": 100.0,
-      "recall_pct": 90.0,
-      "f1_pct": 94.74,
+      "recall_pct": 100.0,
+      "f1_pct": 100.0,
       "frr_pct": 0.0,
-      "label_switches_total": 1,
-      "transits_locked_pct": 90.0,
-      "geo60_calls_encoded": 204,
-      "geo60_calls_skipped": 216,
-      "geo60_calls_saved_pct": 51.43
+      "label_switches_total": 7,
+      "transits_locked_pct": 100.0,
+      "geo60_calls_encoded": 222,
+      "geo60_calls_skipped": 198,
+      "geo60_calls_saved_pct": 47.14
     }
   },
   "rotary_1d_60bin": {
@@ -171,8 +195,8 @@
       "regime_accuracy_pct": 100.0,
       "anomaly_f1_pct": 100.0,
       "false_alarm_rate_pct": 0.0,
-      "median_us_per_rev": 253.05,
-      "revs_per_sec_1core": 3951.8
+      "median_us_per_rev": 68.06,
+      "revs_per_sec_1core": 14693.9
     },
     "fft_1d_32B": {
       "bytes": 32,
@@ -181,8 +205,8 @@
       "regime_accuracy_pct": 100.0,
       "anomaly_f1_pct": 100.0,
       "false_alarm_rate_pct": 0.0,
-      "median_us_per_rev": 168.32,
-      "revs_per_sec_1core": 5941.2
+      "median_us_per_rev": 44.6,
+      "revs_per_sec_1core": 22419.0
     }
   }
 }

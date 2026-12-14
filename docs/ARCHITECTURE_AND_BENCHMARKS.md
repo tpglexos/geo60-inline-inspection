@@ -1,6 +1,6 @@
 # Architecture and Benchmarks
 
-Technical reference for `geo60-inline-inspection` v0.1.0: station architecture, `libgeo60.so` 2D descriptor and Slot-0 layout, border-intrusion guard, temporal gate, 1D Base-60 rotary sampling, benchmark methodology, and measured results.
+Technical reference for `geo60-inline-inspection` v0.2.0: station architecture, `libgeo60.so` 2D descriptor + `Geo60EvalResult` (`64 B`), Slot-0 layout, border-intrusion guard, temporal gate, 1D Base-60 rotary sampling, benchmark methodology, and measured results.
 
 ---
 
@@ -102,26 +102,26 @@ Linux `x86_64`, AVX2 enabled, 1 CPU thread (`cv2.setNumThreads(1)`). Latency/thr
 
 | Method | Vector | Bank RAM | Median Latency | Throughput | SKU Acc (OK) | Defect F1 | FRR | `obstructed_hole` | `edge_burr` | `subtle_micro_burr` | `chipped_corner` | `bent_deformed` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `geo60_128B` | 128 B | 9.0 KiB | 1,152.3 us | 868 /s | 100.00% | **96.04%** | **0.83%** | **100.0%** (60/60) | **91.7%** | **73.3%** | **100.0%** | **100.0%** |
-| `opencv_ccomp_hybrid` | 144 B | 10.1 KiB | 882.3 us | 1,133 /s | 100.00% | 87.73% | 4.58% | **100.0%** (60/60) | 66.7% | 53.3% | 85.0% | 100.0% |
-| `fourier_contour_128B` | 128 B | 9.0 KiB | 630.2 us | 1,587 /s | 100.00% | 77.95% | 4.17% | 25.0% | 68.3% | 51.7% | 85.0% | 100.0% |
-| `hu_moments_28B` | 28 B | 2.0 KiB | 581.3 us | 1,720 /s | 74.17% | 32.97% | 1.67% | 28.3% | 23.3% | 10.0% | 23.3% | 15.0% |
+| `geo60_128B` | 128 B | 9.0 KiB | 478.1 us | 2,092 /s | 100.00% | **97.12%** | **1.67%** | **100.0%** (60/60) | **95.0%** | **83.3%** | **100.0%** | **100.0%** |
+| `opencv_ccomp_hybrid` | 144 B | 10.1 KiB | 180.8 us | 5,532 /s | 100.00% | 87.73% | 4.58% | **100.0%** (60/60) | 66.7% | 53.3% | 85.0% | 100.0% |
+| `fourier_contour_128B` | 128 B | 9.0 KiB | 126.1 us | 7,930 /s | 100.00% | 77.95% | 4.17% | 25.0% | 68.3% | 51.7% | 85.0% | 100.0% |
+| `hu_moments_28B` | 28 B | 2.0 KiB | 118.3 us | 8,453 /s | 74.17% | 32.97% | 1.67% | 28.3% | 23.3% | 10.0% | 23.3% | 15.0% |
 
-Note on `match` latency: single-scan matching measured from Python (`~64 us`) reflects `ctypes` FFI call overhead. Inside a native C/C++/Rust loop scanning `72` L1d-resident prototypes, `geo60_search_top1_128` (`Geo60Runtime.bench_search_us`) executes in sub-microsecond time.
+Note on `match` latency: `geo60_128B` executes encoding, `128 B` AVX2 search, `structural_dist`, and native contour HF metrics in a single C ABI pass (`geo60_eval_unified`, `478.1 us` total including Python/ctypes + border guard).
 
 ### B. Temporal Gate Under `18%` Asymmetric Occlusion
 
 | Policy at the Ejector | Precision | Recall | F1 | FRR | Label Switches | Encoder Calls Skipped |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Raw single scan | 63.83% | 100.00% | 77.92% | 56.67% | 65 | 0.0% |
-| `TemporalGateTracker` (`lock_votes=3`) | **100.00%** | 90.00% | **94.74%** | **0.00%** | **1** | **51.43%** (216/420) |
+| Raw single scan | 66.67% | 100.00% | 80.00% | 50.00% | 60 | 0.0% |
+| `TemporalGateTracker` (`lock_votes=3`) | **100.00%** | **100.00%** | **100.00%** | **0.00%** | **7** | **47.14%** (198/420) |
 
 ### C. Rotary 1D Telemetry (`400` Revolutions, `60` Bins/Rev)
 
 | Method | Signature | Type / Metric | 4-Regime Acc | Anomaly F1 | False Alarm (FAR) | Median Latency | Rate (1 Core) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `base60_1d_32B` | 32 B | `uint8` / integer L1 | 100.00% | 100.00% | 0.00% | 253.1 us | 3,952 rev/s |
-| `fft_1d_32B` | 32 B | `float32` / L2 | 100.00% | 100.00% | 0.00% | 168.3 us | 5,941 rev/s |
+| `base60_1d_32B` | 32 B | `uint8` / integer L1 | 100.00% | 100.00% | 0.00% | 68.1 us | 14,694 rev/s |
+| `fft_1d_32B` | 32 B | `float32` / L2 | 100.00% | 100.00% | 0.00% | 44.6 us | 22,419 rev/s |
 
 ---
 
@@ -130,4 +130,4 @@ Note on `match` latency: single-scan matching measured from Python (`~64 us`) re
 - **Synthetic testbench:** all scans and waveforms come from `inline_qa/` simulators. They validate geometric and spectral separation under rotation, scale drift, scanline jitter, border intrusion, and asymmetric occlusion, not optical physics on a live factory line. Qualify thresholds with real shadow-mode samples (including bare-metal specular reflections and gantry vibration) before production deployment.
 - **Scale invariance:** `libgeo60.so` is invariant to `+-8%` stand-off scale drift by design. Uniform isotropic sizing errors (e.g. `0.2%` oversized part with identical shape) require pairing with a calibrated bounding-box dimensional check in mm.
 - **Single-part border assumption:** `strip_border_intruders` assumes the inspected part is larger than any neighboring part edge intruding on the curtain window and separated from it by at least 1 background pixel.
-- **Micro-burr trade-off:** defects near the `1-2 px` scanline jitter floor (`subtle_micro_burr`) yield `73.3%` single-scan recall at `0.83%` FRR (`90.0%` transit recall in Benchmark B) under a *nominal-only* threshold without increasing false rejects on OK parts.
+- **Micro-burr trade-off:** defects near the `1-2 px` scanline jitter floor (`subtle_micro_burr`) yield `83.3%` single-scan recall at `1.67%` FRR (`100.0%` transit F1 in Benchmark B) under a *nominal-only* threshold.
